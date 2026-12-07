@@ -1,0 +1,740 @@
+package com.wxgate.app
+
+import android.app.Notification
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.os.Build
+import android.os.IBinder
+import android.os.PowerManager
+import android.os.SystemClock
+import android.util.Base64
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.random.Random
+
+/**
+ * 自动回复的主循环。
+ *
+ * 和 1.x 最大的不同：不再依赖无障碍（微信不给），改成
+ *   截屏 → 离线 OCR → 调模型 → 剪贴板粘贴 → 发送
+ * 全程通过 Shizuku 的 shell 身份执行，所以分身（user 999）里的微信也能操作。
+ */
+class RunnerService : Service() {
+
+    companion object {
+        @Volatile
+        var running = false
+            private set
+
+        /** 调试开关：跳过「最后一条是我发的」和判重，强行再回一次。 */
+        @Volatile
+        var forceNext = false
+
+        /** 微信此刻是不是在前台。不在前台时引擎什么也看不到 —— 界面要把这句话说出来，别让人干等。 */
+        @Volatile var wxInFront = false
+
+        /** 最近一轮看到的对话（给「现在整理一次」用） */
+        @Volatile var lastHistory: List<ApiClient.Msg> = emptyList()
+
+        /** 调试用：下一轮不发接口，直接把这个字符串打进输入框发出去（验证打字节奏用）。 */
+        @Volatile
+        var debugText: String? = null
+
+        /** 调试用：假装对方刚说了这句话，走完整的「接口 → 打字 → 发送」流程。 */
+        @Volatile
+        var debugAsk: String? = null
+
+        @Volatile
+        private var instance: RunnerService? = null
+
+        /** 立刻跑一轮，不用等心跳。 */
+        fun wake() {
+            instance?.let { s ->
+                try {
+                    s.worker.interrupt()
+                } catch (_: Throwable) {
+                }
+            }
+        }
+
+        const val ACTION_START = "com.wxgate.app.action.START"
+        const val ACTION_STOP = "com.wxgate.app.action.STOP"
+
+        fun start(ctx: Context) {
+            val i = Intent(ctx, RunnerService::class.java).setAction(ACTION_START)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) ctx.startForegroundService(i)
+            else ctx.startService(i)
+        }
+
+        fun stop(ctx: Context) {
+            ctx.startService(Intent(ctx, RunnerService::class.java).setAction(ACTION_STOP))
+        }
+
+        /** 通知栏「看一眼」：截一屏、认一下，结果直接弹出来。 */
+        fun lookOnce(ctx: Context): String {
+            if (!Shell.connected()) return "还没连上手机（设置 → 连接手机）"
+            if (!Shell.granted()) return "还没连上手机（设置 → 连接手机）"
+            val focus = Shell.text("dumpsys window 2>/dev/null | grep -m1 mCurrentFocus").trim()
+            val png = ScreenChat.capture() ?: return "截屏失败"
+            val bmp = ScreenChat.decode(png) ?: return "图片解码失败"
+            val ime = Shell.text("dumpsys input_method 2>/dev/null | grep -m1 mInputShown").contains("true")
+            val chat = ScreenChat.read(bmp, if (ime) 0.55f else 0.93f) ?: return "没认出文字（是不是不在聊天页）"
+            val last = chat.lastOther
+            val head = "「${chat.title}」气泡 ${chat.bubbles.size} 条"
+            val tail = if (last != null) "；最后一句：${last.text.take(30)}" else "；没有对方消息"
+            Log2.add("[look] $head$tail")
+            return if (focus.contains(WxTree.WECHAT_PKG)) head + tail else head + tail + "（微信不在前台）"
+        }
+    }
+
+    private val worker = Thread(null, { loop() }, "wx-runner")
+    private val alive = AtomicBoolean(true)
+    private var wake: PowerManager.WakeLock? = null
+
+    private var lastHandledKey = ""
+    private var lastScreenHash = 0
+
+    /** 上一次真正发出去的那句话，用来兜底：万一 OCR 把自己的气泡认成对方的，也能认出来 */
+    private var lastSentText = ""
+    private var lastReplyAt = 0L
+
+    /** 第一次看见这条新消息的时刻，用来算「从看到到开始打字」用了多久 */
+    private var newSeenAt = 0L
+
+    /** 回完一条后的硬冷却；期间除非对方又发新消息，否则不再回 */
+    private var noReplyUntil = 0L
+    private var lastPerfAt = 0L
+    private var statusAt = 0L
+    private var pendingCount = -1
+    private var pendingNorm = ""
+    private var quietSince = 0L
+    private var quietUntil = 0L
+    private var failKey = ""
+    private var failCount = 0
+    private var traceAt = 0L
+
+    /** 本轮生效的最短间隔与随机浮动，每次回复后重新抽一次。 */
+    private var minIntervalSec = 8
+    private var jitterMs = 0L
+
+    /** 输入框里是不是还有我们粘进去、没发出去的字。只有这种时候才需要清空。 */
+    private var boxDirty = false
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        running = true
+        instance = this
+        val pm = getSystemService(PowerManager::class.java)
+        wake = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "wxgate:runner").apply {
+            setReferenceCounted(false)
+            acquire(10 * 60 * 60 * 1000L)
+        }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            shooDown()
+            return START_NOT_STICKY
+        }
+        startForeground(41, buildNotification())
+        if (!worker.isAlive) worker.start()
+        return START_STICKY
+    }
+
+    override fun onDestroy() {
+        shooDown()
+        super.onDestroy()
+    }
+
+    private fun shooDown() {
+        alive.set(false)
+        running = false
+        if (instance === this) instance = null
+        try {
+            wake?.release()
+        } catch (_: Throwable) {
+        }
+        wake = null
+        stopForeground(true)
+        stopSelf()
+    }
+
+    private fun buildNotification(): Notification = Notif.build(this)
+
+    private fun loop() {
+        while (alive.get()) {
+            val p = Prefs.of(this)
+            var sleep = (p.heartbeatSec.coerceAtLeast(3)) * 1000L
+            try {
+                // 手机重启、App 被杀后重装、Wi-Fi 换了，都要能自己接回去
+                if (p.enabled && !Shell.connected()) Shell.autoConnect(this)
+                if (p.enabled && Shell.granted()) {
+                    sleep = tick(p)
+                }
+            } catch (e: Throwable) {
+                Log2.add("[run] ${e.javaClass.simpleName}: ${e.message}")
+                // 被 wake() 打断时不要沿用上一轮的长时间休眠，否则「看一眼/强制回」要等半分钟
+                sleep = 600L
+            }
+            try {
+                Thread.interrupted() // 清掉打断标记，别让下一轮立即再抛
+                Thread.sleep(sleep.coerceIn(250L, 30_000L))
+            } catch (e: InterruptedException) {
+                if (!alive.get()) break
+                // 被 wake() 叫醒：立刻再跑一轮
+            }
+        }
+    }
+
+    /** 跑一轮；返回下一轮该等多久。 */
+    private fun tick(p: Prefs): Long {
+        val nowT = SystemClock.elapsedRealtime()
+        // 排障用：每 4 秒最多留一条「这一轮走到哪了」，不然出问题只能瞎猜
+        var lastTrace = traceAt
+        fun trace(msg: String) {
+            if (nowT - lastTrace > 4_000) {
+                lastTrace = nowT
+                traceAt = nowT
+                Log2.add("[t] $msg")
+            }
+        }
+
+        val pm = getSystemService(PowerManager::class.java)
+        if (!pm.isInteractive) {
+            trace("屏幕灭着")
+            return 5000
+        }
+
+        val focus = Shell.text("dumpsys window 2>/dev/null | grep -m1 mCurrentFocus")
+        wxInFront = focus.contains(WxTree.WECHAT_PKG)
+        if (!wxInFront) {
+            trace("前台不是微信：" + focus.trim().take(70))
+            return 5000
+        }
+
+        val user = Regex("""u(\d+)\s+""").find(focus)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+
+        // 键盘如果还开着，它会把屏幕下半截盖住；正文只取到 55%，最新几条消息就看不见了，
+        // 结果就是「消息明明来了却一直不回」。所以抓屏前先把键盘收掉。
+        if (imeShown()) {
+            sh("input keyevent 4", 8_000, "抓屏前收键盘")
+            Thread.sleep(260)
+        }
+
+        val capT0 = SystemClock.elapsedRealtime()
+        val png = ScreenChat.capture()
+        val capMs = SystemClock.elapsedRealtime() - capT0
+        if (png == null) {
+            trace("截屏失败")
+            return 2000
+        }
+        // 画面没变就跳过 OCR。屏幕 1 秒看一次也不心疼，因为没变化时几乎不耗 CPU。
+        val screenHash = png.contentHashCode()
+        if (screenHash == lastScreenHash && debugText == null && debugAsk == null && !forceNext) {
+            return 500
+        }
+        lastScreenHash = screenHash
+
+        val bmp = ScreenChat.decode(png)
+        if (bmp == null) {
+            trace("解图失败 ${png.size}B")
+            return 2000
+        }
+        val ocrT0 = SystemClock.elapsedRealtime()
+        val chat = ScreenChat.read(bmp, if (imeShown()) 0.55f else 0.93f)
+        val ocrMs = SystemClock.elapsedRealtime() - ocrT0
+        val nowPerf = SystemClock.elapsedRealtime()
+        if (chat != null && nowPerf - lastPerfAt > 60_000L) { lastPerfAt = nowPerf; Log2.add("[perf] 抓屏 ${capMs}ms + 认字 ${ocrMs}ms") }
+        if (chat == null) {
+            trace("没认出聊天页 ${bmp.width}x${bmp.height}")
+            return 2000
+        }
+
+        // 微信首页（会话列表 / 通讯录 / 发现 / 我）也有一堆「气泡」，但那里没有输入框。
+        // 以前会当成聊天页，白等十秒键盘、还差点往列表里发字，必须挡掉。
+        val head = chat.title.trim()
+        if (head == "微信" || head.startsWith("微信(") || head.startsWith("微信（") ||
+            head == "通讯录" || head == "发现" || head == "我"
+        ) {
+            trace("不在聊天页：$head")
+            return 1200
+        }
+
+        // 调试用：ASKS 广播塞进来的「对方那句话」
+        val ask = debugAsk
+        if (ask != null) debugAsk = null
+        val last = chat.lastOther ?: ask?.let { ScreenChat.Bubble(it, false, chat.height, chat.height) }
+
+        // 调试入口：广播带了一段话就直接发，不判重、不调接口（验证「等键盘 → 粘贴 → 停顿 → 发送」）
+        val dbgOnly = debugText
+        if (dbgOnly != null) {
+            debugText = null
+            Log2.add("[dbg] 测试发送：${dbgOnly.take(30)}")
+            val ok = typeAndSend(user, chat.width, chat.height, dbgOnly)
+            lastSentText = dbgOnly
+            Log2.add("[dbg] 发送" + if (ok) "完成" else "失败")
+            return 8000
+        }
+
+        if (last == null) {
+            trace("u$user 气泡${chat.bubbles.size} 没有对方消息")
+            return 900
+        }
+        if (!forceNext && last.text.trim() == lastSentText) {
+            trace("读到自己刚发的那句，跳过")
+            return 1200
+        }
+        val lastMine = chat.lastMine
+        // 自己最后一条比对方的新 —— 说明已经回过了
+        if (!forceNext && lastMine != null && lastMine.bottom > last.bottom) {
+            trace("最后一条是我发的，不用回")
+            return 1200
+        }
+
+        if (!allowed(p, chat.title)) {
+            trace("不在白名单：${chat.title}")
+            return 3000
+        }
+
+        // 判重：同一条消息只回一次。四道闸门，任一道拦下就等下一轮。
+        // ① 内存里的上一次 key；② 持久化 key + 5 分钟窗口；
+        // ③ 同会话 + 同一句话 + 对方气泡数没变（OCR 把字认花了也能拦住）；
+        // ④ 回复后的硬冷却（除非对方又发了新的一条）。
+        val key = last.text
+        val norm = key.filter { it.isLetterOrDigit() }
+        val otherCount = chat.bubbles.count { !it.mine }
+        val now0 = SystemClock.elapsedRealtime()
+        // 每 10 秒留一行现场：标题、对方条数、已回条数、气泡总数、键盘状态。
+        // 「为什么不回」基本都能从这一行读出来。
+        if (now0 - statusAt > 10_000L) {
+            statusAt = now0
+            Log2.add("[s] ${chat.title} 对方$otherCount 已回${p.replyCount} 共${chat.bubbles.size}条 键盘${if (imeShown()) "开" else "关"}")
+        }
+        // 第一次跑（刚装好 / 刚清过数据）先只记住进度，不去追几小时前的旧消息。
+        if (!forceNext && p.lastKey.isEmpty() && p.replyCount == 0) {
+            p.lastKey = key
+            p.lastKeyNorm = norm
+            p.lastKeyAt = now0
+            p.replyCount = otherCount
+            trace("先记住当前进度，不追旧消息")
+            return 1500
+        }
+
+        // 是不是「新消息」：对方条数变多，或者最后一句的**正文**变了，都算。
+        // 用去标点版比较：OCR 每次都会多认或少认几个「?」「。」，拿原字符串比会永远判成新消息。
+        val unanswered = otherCount - p.replyCount
+        val isNew = forceNext || unanswered > 0 ||
+                (norm.length >= 2 && norm != p.lastKeyNorm)
+        if (!forceNext) {
+            if (!isNew) {
+                trace("这句刚回过")
+                return 600
+            }
+            if (newSeenAt == 0L) newSeenAt = now0
+            if (now0 < noReplyUntil) {
+                trace("刚回完，等一下")
+                return 500
+            }
+        }
+
+        // 只有「一口气来了两条以上」才等一下让他说完；单独一条立刻回。
+        if (!forceNext && unanswered >= 2) {
+            if (otherCount != pendingCount || norm != pendingNorm) {
+                pendingCount = otherCount
+                pendingNorm = norm
+                quietUntil = SystemClock.elapsedRealtime() + 800L
+                if (quietSince == 0L) quietSince = SystemClock.elapsedRealtime()
+                trace("对方连发，等一下")
+                return 400
+            }
+            if (SystemClock.elapsedRealtime() < quietUntil &&
+                SystemClock.elapsedRealtime() - quietSince < 4000L
+            ) return 300
+        }
+        quietSince = 0L
+
+        val now = SystemClock.elapsedRealtime()
+        minIntervalSec = p.minIntervalSec
+        val waitMs = minIntervalSec * 1000L + jitterMs - (now - lastReplyAt)
+        if (!forceNext && lastReplyAt > 0 && waitMs > 0) {
+            // 还不够间隔，下次再看（别一次睡太久，新消息才能插进来）
+            return minOf(waitMs + 60L, 1200L)
+        }
+
+        // 调试用：广播里带了要发的话，就跳过接口，直接发这句
+        val dbg = debugText
+        debugText = null
+
+        val history = buildHistory(chat, 8)
+        lastHistory = history
+        p.transcript = history.joinToString("\n") {
+            (if (it.role == "assistant") "a" else "u") + "|" + it.content.replace('\n', ' ')
+        }
+        // 对方一次发了好几条：把它们并成一段一起理解
+        val incoming = chat.bubbles.filter { !it.mine }
+        val batchText = if (otherCount > p.replyCount) incoming.takeLast(otherCount - p.replyCount).joinToString("\n") { it.text } else ""
+
+        // 先点开输入框、敲两下，对面的「对方正在输入…」立刻亮起来；
+        // 接口那边想两三秒，这期间继续补按键，输入状态不会掉。
+        val t0 = SystemClock.elapsedRealtime()
+        if (newSeenAt > 0L) {
+            Log2.add("[rt] 从看见新消息到开始回应 ${t0 - newSeenAt}ms")
+            newSeenAt = 0L
+        }
+        val keyboardUp = openKeyboard(user, chat.width, chat.height)
+        if (keyboardUp) nudgeTyping()
+        Log2.add("[perf] 键盘 ${SystemClock.elapsedRealtime() - t0}ms")
+
+        val text = if (dbg != null) {
+            Log2.add("[dbg] 测试发送：${dbg.take(30)}")
+            dbg
+        } else {
+            var outcome: ApiClient.Outcome? = null
+            val asker = Thread {
+                outcome = ApiClient.chat(
+                    baseUrl = p.baseUrl,
+                    apiKey = p.apiKey,
+                    model = p.model,
+                    system = Persona.system(p),
+                    history = history.dropLast(1),
+                    userText = ask ?: batchText.ifEmpty { history.lastOrNull()?.content ?: last.text }
+                )
+            }
+            asker.isDaemon = true
+            asker.start()
+
+            var waited = 0
+            while (asker.isAlive && waited < 30_000) {
+                Thread.sleep(300)
+                waited += 300
+                // 每 1.2 秒补一次按键，让「正在输入」一直亮着
+                if (keyboardUp && waited % 1200 == 0) nudgeTyping()
+            }
+
+            Log2.add("[perf] 接口 ${waited}ms")
+            val o = outcome
+            if (o == null || !o.ok) {
+                if (failKey != key) {
+                    failKey = key
+                    failCount = 0
+                }
+                failCount++
+                // 同一条消息连续失败只提醒前两次，之后退避到 60 秒一次，别刷屏也别狂打接口
+                if (failCount <= 2) Log2.add("[api] 失败：" + (o?.error ?: "超时"))
+                return minOf(10_000L * failCount, 60_000L)
+            }
+            failKey = ""
+            failCount = 0
+            o.text
+        }
+
+        Log2.add("[ai] ${chat.title} ← ${text.take(40)}")
+        val t1 = SystemClock.elapsedRealtime()
+        // 语音回复：短句才发语音，太长的还是打字（免得按住几十秒）
+        val useVoice = p.voiceReply && text.length <= p.voiceLenMax
+        val sent = if (useVoice) {
+            val ok = VoiceSender.send(this, user, chat.width, chat.height, text)
+            if (!ok) typeAndSend(user, chat.width, chat.height, text, keyboardUp) else true
+        } else {
+            typeAndSend(user, chat.width, chat.height, text, keyboardUp)
+        }
+        Log2.add("[perf] 发送 ${SystemClock.elapsedRealtime() - t1}ms，合计 ${SystemClock.elapsedRealtime() - t0}ms")
+        forceNext = false
+        if (sent) {
+            lastHandledKey = key
+            p.lastKey = key
+            p.lastKeyNorm = norm
+            p.lastKeyAt = SystemClock.elapsedRealtime()
+            p.replyTitle = chat.title.trim()
+            p.replyNorm = norm
+            p.replyCount = otherCount
+            lastSentText = text
+            noReplyUntil = SystemClock.elapsedRealtime() + 1_200L
+            lastReplyAt = SystemClock.elapsedRealtime()
+            // 每回一条都换一个新的随机间隔，别让人看出「每 8 秒准点回一次」
+            minIntervalSec = p.minIntervalSec
+            jitterMs = Random.nextLong(0L, (minIntervalSec * 120L).coerceAtLeast(400L))
+            p.bumpToday()
+            Notif.update(this)
+            refreshMemorySoon(p, history)
+            refreshEvolveSoon(p, history)
+        } else {
+            Log2.add("[send] 粘贴或发送失败")
+        }
+        return 350L
+    }
+
+    /** 关系与心情要打一次接口，同样丢后台。 */
+    private fun refreshEvolveSoon(p: Prefs, transcript: List<ApiClient.Msg>) {
+        if (!p.evolveOn) return
+        val snapshot = transcript.takeLast(8)
+        Thread {
+            try {
+                Evolve.refresh(p, snapshot)
+            } catch (e: Throwable) {
+                Log2.add("[ev] 失败 ${e.javaClass.simpleName}")
+            }
+        }.start()
+    }
+
+    /** 记忆更新要打一次接口，放后台做，别堵住聊天循环。 */
+    private fun refreshMemorySoon(p: Prefs, transcript: List<ApiClient.Msg>) {
+        if (!Memory.shouldRefresh(p)) return
+        val snapshot = transcript.takeLast(8)
+        Thread {
+            try {
+                Memory.refresh(p, snapshot)
+            } catch (e: Throwable) {
+                Log2.add("[mem] 整理失败 ${e.javaClass.simpleName}")
+            }
+        }.start()
+    }
+
+    private fun allowed(p: Prefs, title: String): Boolean {
+        val wl = p.whitelistEntries()
+        if (wl.isEmpty()) return true
+        return wl.any { title.contains(it, ignoreCase = true) }
+    }
+
+    private fun buildHistory(chat: ScreenChat.Chat, count: Int): List<ApiClient.Msg> {
+        val tail = chat.bubbles.takeLast(count.coerceIn(2, 30))
+        if (tail.isEmpty()) return emptyList()
+        return tail.map {
+            ApiClient.Msg(if (it.mine) "assistant" else "user", it.text)
+        }
+    }
+
+    private fun imeShown(): Boolean {
+        val out = sh("dumpsys input_method 2>/dev/null | grep -m1 mInputShown", 8_000, "键盘状态")
+        return out.contains("true")
+    }
+
+    private fun waitIme(): Boolean {
+        for (i in 0 until 6) {
+            if (imeShown()) return true
+            Thread.sleep(150)
+        }
+        return false
+    }
+    /** 点输入框直到键盘真的弹出来。键盘不出来时，粘贴的字不会进微信的输入框，对面也看不到输入状态。 */
+    private fun openKeyboard(user: Int, w: Int, h: Int): Boolean {
+        if (imeShown()) return true
+        ensureTextMode(w, h)
+        for (ratio in doubleArrayOf(0.972, 0.962, 0.955, 0.985)) {
+            // 微信的输入框对「瞬间点击」不敏感，用 90ms 的原地 swipe 才稳定触发
+            sh("input swipe ${w / 2} ${(h * ratio).toInt()} ${w / 2} ${(h * ratio).toInt()} 90", 10_000, "点输入框")
+            if (waitIme()) return true
+            Thread.sleep(160)
+        }
+        Log2.add("[send] 键盘没弹出（四次都没点上输入框）")
+        return false
+    }
+
+    /**
+     * 如果输入栏现在是「按住 说话」，先按左侧那个小图标切回键盘。
+     * 只有真的认出这四个字才去点，否则会把正常的键盘模式切走 —— 之前就是这么把用户手机点成语音模式的。
+     */
+    private fun ensureTextMode(w: Int, h: Int) {
+        val png = ScreenChat.capture() ?: return
+        if (!ScreenChat.holdToTalk(png)) return
+        val y = (h * 0.966).toInt()
+        sh("input swipe 77 $y 77 $y 90", 10_000, "切回键盘")
+        Thread.sleep(340)
+        Log2.add("[send] 输入栏是「按住说话」，已切回键盘")
+    }
+
+    /**
+     * 制造一次真实按键：敲一个字母再退格。
+     * 空格不算「在打字」，微信不会给对面推提示；字母是真字符，敲完立刻删掉，内容净变化为零，
+     * 所以既不会污染粘贴进去的正文，又能靠这一次次按键让对面的「对方正在输入…」一直亮着。
+     */
+    private fun nudgeTyping() {
+        sh("input text a", 6_000, "敲字")
+        sh("input keyevent 67", 6_000, "退格")
+    }
+
+    /** 复制到剪贴板 → 点输入框 → 等键盘真的弹出来 → 清空并粘贴 → 停一会装作在打字 → 发送。 */
+    private fun typeAndSend(user: Int, w: Int, h: Int, text: String, keyboardReady: Boolean = false): Boolean {
+        // 首选：临时把输入法换成我们自己的 TypeIme，让它 commitText 逐字敲进去 —— 对面看到的是真人打字。
+        if (typeByIme(user, w, h, text)) {
+            boxDirty = false
+            Thread.sleep(Random.nextLong(150, 260))
+            return true
+        }
+
+        // 回落：剪贴板粘贴。
+        // 对面在微信里只能看到「对方正在输入…」，看不到我们输入框里的字；
+        // 而每次换剪贴板都得起一次 ClipActivity 抢走焦点、键盘会收起来 —— 分段反而把「正在输入」打断。
+        // 所以：一次粘贴 + 全程补按键 + 按长度停顿，效果是键盘一直亮着、字一次性进框、过一会儿才发出去。
+        val b64 = Base64.encodeToString(text.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+        sh("am start --user $user -n com.wxgate.app/.ClipActivity --es b64 $b64", 15_000, "剪贴板")
+        Thread.sleep(180)
+
+        // ClipActivity 起来后微信退到后台、焦点没了：回到微信再点输入框
+        sh("am start --user $user -n com.tencent.mm/.ui.LauncherUI", 12_000, "回微信")
+        Thread.sleep(200)
+        if (!openKeyboard(user, w, h)) {
+            Log2.add("[send] 键盘没弹出来，这条先不发，下一轮再试")
+            return false
+        }
+
+        // 只有上一轮确实没发出去（框里可能还有字）才清空。
+        // 正常情况微信发完会把输入框清干净，这一步就省掉了 —— 120 次退格本身要花一两秒。
+        if (boxDirty) {
+            sh("input keyevent 123", 6_000, "移光标")
+            sh("input keyevent " + "67 ".repeat(40).trim(), 12_000, "清空")
+        }
+        sh("input keyevent 279", 10_000, "粘贴")
+        boxDirty = true
+        nudgeTyping()
+
+        // 字进去之后一直补按键，再按字数停一会儿：对面的「对方正在输入…」从头亮到尾
+        keepTyping((text.length * Random.nextLong(28, 45)).coerceIn(400L, 1500L))
+
+        sh("input keyevent 66", 10_000, "发送")
+        boxDirty = false
+        // 不再主动收键盘：下一轮抓屏前会统一收，留着它还省掉一次按键等待。
+        Thread.sleep(Random.nextLong(200, 350))
+        return true
+    }
+    /**
+     * 借用输入法逐字敲：把输入法临时切到 TypeIme → 广播正文 → 它用 commitText 一个字一个字打进去
+     * → 打完按回车 → 再切回用户原来的输入法。
+     *
+     * 为什么不用 `input text`：系统那条命令只吃 ASCII，中文直接抛
+     * `NullPointerException: Attempt to get length of null array`（InputShellCommand.sendText）。
+     * 为什么不用剪贴板：粘贴是一瞬间的事，对面看不到「对方正在输入…」。
+     */
+    private fun typeByIme(user: Int, w: Int, h: Int, text: String): Boolean {
+        if (text.isBlank()) return false
+        val t0 = SystemClock.elapsedRealtime()
+        val p = Prefs.of(this)
+
+        // 关键：分身（u999）里的微信用的是 **user 0 的输入法服务**（dumpsys 里 session 的 userId=0），
+        // 所以这里切的是 u0 的默认输入法，不能带 --user 999。
+        val cur = Shell.text("settings get secure default_input_method").trim()
+        if (cur.isEmpty()) return false
+        if (cur != TypeIme.ID) {
+            p.prevIme = cur
+            sh("ime enable ${TypeIme.ID}", 10_000, "启用打字输入法")
+            sh("ime set ${TypeIme.ID}", 10_000, "切到打字输入法")
+            Thread.sleep(320)
+        }
+
+        val now = Shell.text("settings get secure default_input_method").trim()
+        if (!now.contains("wxgate")) {
+            Log2.add("[ime] 输入法没切过去（$now），改用粘贴")
+            restoreIme(p)
+            return false
+        }
+
+        if (!openKeyboard(user, w, h)) {
+            // 这里一定要把输入法还回去：否则用户手机上就只剩一个空白键盘，打字全废
+            restoreIme(p)
+            return false
+        }
+        Thread.sleep(160)
+
+        // 敲之前先把框里可能残留的字删干净：不然新字会插在旧字中间（上一版就出过
+        // 「你好呀，今天过得我用输入法…怎么样」这种缝合怪）。
+        sh("input keyevent 123", 5_000, "光标到末尾")
+        sh("input keyevent " + "67 ".repeat(40).trim(), 10_000, "清空输入框")
+        Thread.sleep(120)
+
+        TypeIme.committed = 0
+        val b64 = Base64.encodeToString(text.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+        sh("am broadcast -a ${TypeIme.ACTION_TYPE} -p com.wxgate.app --es b64 $b64", 12_000, "广播正文")
+
+        // 等它真的把字敲完：commitText 是逐字的，committed 由 TypeIme 自己加（同一个进程，能直接读）
+        val deadline = SystemClock.elapsedRealtime() + (text.length * 260L).coerceIn(1_500L, 15_000L)
+        while (SystemClock.elapsedRealtime() < deadline && TypeIme.committed < text.length) {
+            Thread.sleep(60)
+        }
+        if (TypeIme.committed == 0) {
+            Log2.add("[ime] 一个字都没敲进去，改用粘贴")
+            restoreIme(p)
+            return false
+        }
+        Thread.sleep(Random.nextLong(150, 300))
+
+        sh("input keyevent 66", 10_000, "发送")
+        boxDirty = false
+
+        // 切回原输入法，别把键盘留成我们的空面板
+        restoreIme(p)
+        // 顺手收键盘：下一轮抓屏不会被键盘挡住，窗口焦点也稳稳在微信上。
+        // 只在键盘真的开着时才按返回 —— 否则这一下会把聊天页退到会话列表，引擎就再也找不到聊天了。
+        if (imeShown()) sh("input keyevent 4", 5_000, "收键盘")
+        Log2.add("[ime] 逐字敲 ${TypeIme.committed} 字，用了 ${SystemClock.elapsedRealtime() - t0}ms")
+        return true
+    }
+
+    /** 把输入法切回用户原来那个。已经在上面或没记录过就什么都不做，重复调用无害。 */
+    private fun restoreIme(p: Prefs) {
+        val prev = p.prevIme
+        if (prev.isEmpty() || prev == TypeIme.ID) return
+        val cur = Shell.text("settings get secure default_input_method").trim()
+        if (cur == prev) return
+        sh("ime set $prev", 10_000, "切回原输入法")
+    }
+
+    /** 在等待期间持续补按键，让「对方正在输入…」一直亮着，而不是闪一下就消失。 */
+    private fun keepTyping(ms: Long) {
+        val until = SystemClock.elapsedRealtime() + ms
+        while (SystemClock.elapsedRealtime() < until) {
+            nudgeTyping()
+            Thread.sleep(320)
+        }
+    }
+
+    /** 把一段字放进剪贴板并粘贴到输入框。ClipActivity 会把焦点抢走，所以贴完要回微信、重新点输入框。 */
+    private fun pastePart(user: Int, w: Int, h: Int, part: String, first: Boolean) {
+        val b64 = Base64.encodeToString(part.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+        sh("am start --user $user -n com.wxgate.app/.ClipActivity --es b64 $b64", 15_000, "剪贴板")
+        Thread.sleep(160)
+
+        // 回到微信（同一个任务，不会重启页面），把焦点还给它
+        sh("am start --user $user -n com.tencent.mm/.ui.LauncherUI", 12_000, "回微信")
+        Thread.sleep(180)
+
+        // 输入框贴着屏幕底边，实测中心在 h 的 97% 附近；点高了会落到气泡上，键盘不会弹。
+        if (!imeShown()) openKeyboard(user, w, h)
+
+        // 第一段之前先清空上一轮可能残留的文字（空框按了也无害）
+        if (first) {
+            sh("input keyevent 123", 6_000, "移光标")
+            sh("input keyevent " + "67 ".repeat(120).trim(), 20_000, "清空")
+        }
+        sh("input keyevent 279", 10_000, "粘贴")
+        nudgeTyping()
+    }
+
+    /** 按句号/问号切，再合并成 2–3 段；太短就一段。 */
+    private fun splitParts(text: String): List<String> {
+        if (text.length < 14) return listOf(text)
+        val chunks = ArrayList<String>()
+        val sb = StringBuilder()
+        for (ch in text) {
+            sb.append(ch)
+            if (ch == '。' || ch == '！' || ch == '？' || ch == '!' || ch == '?' || ch == '；' || ch == '\n') {
+                chunks.add(sb.toString())
+                sb.setLength(0)
+            }
+        }
+        if (sb.isNotBlank()) chunks.add(sb.toString())
+        if (chunks.size <= 1) return listOf(text)
+        val groups = if (chunks.size <= 3) chunks.size else 3
+        val per = (chunks.size + groups - 1) / groups
+        return chunks.chunked(per).map { it.joinToString("") }.filter { it.isNotBlank() }
+    }
+    /** 跑命令，失败时把退出码和输出记进日志，方便对着真机查。 */
+    private fun sh(cmd: String, ms: Long, label: String): String {
+        val out = Shell.run(cmd, ms)
+        if (out.code != 0) {
+            Log2.add("[send] $label 退出码 ${out.code}: ${out.text.trim().take(120)}")
+        }
+        return out.text
+    }
+}
