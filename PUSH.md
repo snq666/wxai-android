@@ -1,80 +1,48 @@
-# 怎么把它推上 GitHub
+# 维护笔记
 
-> 我（AI）在这台机器上**没有**你的 GitHub 凭据，也**不会**问你要 token。  
-> 更麻烦的是：这台机器到 `github.com:443` 的 git 连接是超时的（node 能连 TCP，git 连不上），所以最后一步必须由你在**能上 GitHub 的环境**里执行。  
-> 仓库已经初始化好、提交好，直接推即可。
+仓库已经推到 <https://github.com/snq666/wxai-android>（public，`main`）。
 
-## 方式 A：命令行（最快）
+## 以后怎么再推
+
+这台开发机的 `git` 直连 `github.com` 会超时，但系统里跑着 Clash（mixed 端口 `7897`），所以推送前给 git 指个代理就行：
+
+```powershell
+$env:HTTPS_PROXY = "http://127.0.0.1:7897"
+$env:HTTP_PROXY  = "http://127.0.0.1:7897"
+git push
+```
+
+或者在仓库里固化（只影响本机，不进版本库）：
+
+```powershell
+git config --local http.proxy http://127.0.0.1:7897
+```
+
+凭据由 Windows 凭据管理器（Git Credential Manager）提供，不需要手动填 token。
+
+## 自己从零建仓库（换机器时）
 
 ```bash
-cd wxai-android
-
-# 1. 在 GitHub 网页上先建一个空仓库：wxai-android，Public，不要勾 README/.gitignore/LICENSE
-# 2. 把 <你的账号> 换掉
-git remote add origin https://github.com/<你的账号>/wxai-android.git
-git branch -M main
+git init -b main
+git add -A
+git commit -m "微信 AI 7.9"
+git remote add origin https://github.com/<账号>/wxai-android.git
 git push -u origin main
 ```
 
-第一次 push 会弹出 GitHub 登录（浏览器或 token），用你自己的账号即可。
+GitHub 上建仓库时选 **Public**，不要勾 README / .gitignore / License（会和本地历史冲突）。
 
-## 方式 B：SSH
+## 当前状态
 
-```bash
-git remote add origin git@github.com:<你的账号>/wxai-android.git
-git branch -M main
-git push -u origin main
-```
+- 96 个文件，`versionCode 73` / `versionName 7.9`
+- `dist/wxai-7.9.apk`：59,492,119 字节
+  SHA-256 `BBAE93AF23B7DB77A122B5C4A4B81D8B7E3B17DE8A5F097604B37B7F0731EAF0`
+- 许可证 GPL-3.0（因为内置 ADB 客户端用的是 GPL 的 `libadb-android`）
 
-## 方式 C：GitHub Desktop / VS Code
+## 发版建议
 
-把 `wxai-android` 文件夹拖进 GitHub Desktop → Publish repository → 取消勾选 Private。
+`dist/` 里放 APK 只是为了让「下载即用」成立，但它会让仓库变大。正式发版建议：
 
----
-
-## 如果这台机器连不上 GitHub（当前就是这样）
-
-我已经在 `wxai-android/dist/wxai-android.bundle` 打了一个 **git bundle**（整个仓库打成一个文件，含历史）。把这个文件夹（或 bundle）拷到能上网的电脑上：
-
-```bash
-git clone wxai-android.bundle wxai-android
-cd wxai-android
-git remote set-url origin https://github.com/<你的账号>/wxai-android.git
-git push -u origin main
-```
-
-## 仓库里都有什么
-
-```
-wxai-android/
-├─ README.md              项目介绍、原理、编译、使用
-├─ CONTRIBUTING.md        参与开发：底线、代码地图、调试广播、血泪坑
-├─ LICENSE                GPL-3.0
-├─ docs/
-│  ├─ ARCHITECTURE.md     为什么不用无障碍、ADB 怎么接、OCR 气泡判定、判重、人格/记忆/关系、废弃路径
-│  ├─ USAGE.md            用户使用说明（配对、接口、人设、FAQ）
-│  └─ img/                截图
-├─ dist/
-│  └─ wxai-7.9.apk        当前版本安装包（versionCode 73）
-├─ gradlew / gradlew.bat / gradle/wrapper/   Gradle 8.7 wrapper
-├─ settings.gradle.kts / build.gradle.kts / gradle.properties
-└─ app/                   全部源码（Kotlin + XML）
-```
-
-## 推之前请确认
-
-- [ ] 仓库是 **Public**（在 Settings → General → Danger Zone → Change visibility）
-- [ ] `dist/wxai-7.9.apk` 的 SHA-256 是 `BBAE93AF23B7DB77A122B5C4A4B81D8B7E3B17DE8A5F097604B37B7F0731EAF0`
-- [ ] 没有 `local.properties`（里面是本机 SDK 路径，已在 .gitignore）
-- [ ] 没有 `adbkey.pk8` / `adbcert.der` / 任何 keystore（已在 .gitignore）
-- [ ] README 里的仓库地址 / 你的用户名如需修改，改完再提交一次
-
-## 关于许可证（重要）
-
-`app` 依赖 `com.github.MuntashirAkon:libadb-android`，它是 **GPL-3.0**。因此：
-
-- 仓库用 GPL-3.0 发布（`LICENSE` 已放好）
-- 别人可以看、可以改、可以再分发，但**分发修改版时也要开源**
-- 想闭源商用，必须先把 ADB 那层换成自己实现的（无线调试的 SPAKE2 + TLS-PSK），否则会被传染
-
-如果你不想被 GPL 约束，也有一条路：把 `Shell.kt` 里 libadb 的那部分抽成一个可替换的接口，主仓库只放接口 + 一个「参考实现」放在单独仓库 —— 但那是后面的事，现在先按 GPL 发布最省事。
+1. 打 tag：`git tag -a v7.9 -m "7.9" && git push --tags`
+2. 在 GitHub 上把这个 tag 建成 Release，把 `dist/wxai-7.9.apk` 作为 Release 附件上传
+3. 之后可以把 `dist/` 里的 APK 删掉（`.gitignore` 里加 `dist/*.apk`），仓库只留源码
