@@ -6,7 +6,6 @@
 > 它不是「拦截协议」也不是「改包」：微信仍然是那个微信，所有动作都是**真实的点击和打字**，因此对微信版本不敏感，也不违反「修改客户端」那条红线。
 
 <p align="center">
-  <img src="docs/img/status.png" width="31%" alt="状态页" />
   <img src="docs/img/persona.png" width="31%" alt="人格页" />
 </p>
 
