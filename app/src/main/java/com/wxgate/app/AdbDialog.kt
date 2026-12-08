@@ -53,6 +53,12 @@ object AdbDialog {
     }
 
     fun show(ctx: Context, onDone: () -> Unit = {}) {
+        // 已经连上了就别再弹配对框 —— 这就是用户看到的「我怎么又要填一遍码」
+        if (Shell.connected()) {
+            android.widget.Toast.makeText(ctx, "已经连着手机了", android.widget.Toast.LENGTH_SHORT).show()
+            onDone()
+            return
+        }
         val p = Prefs.of(ctx)
         val view = android.view.LayoutInflater.from(ctx).inflate(R.layout.dialog_adb, null)
         val etCode = view.findViewById<EditText>(R.id.et_pair_code)

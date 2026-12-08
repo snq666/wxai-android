@@ -11,8 +11,8 @@ android {
         applicationId = "com.wxgate.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 73
-        versionName = "7.9"
+        versionCode = 76
+        versionName = "7.12"
     }
 
     buildTypes {

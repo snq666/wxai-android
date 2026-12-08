@@ -46,15 +46,27 @@ class SettingsFragment : Fragment(R.layout.fragment_settings) {
 
         view.findViewById<View>(R.id.row_a11y).setOnClickListener {
             val p = Prefs.of(requireContext())
-            if (p.pairedBefore && !Shell.connected()) {
-                // 已配对过：后台自己连，别再让用户填码
-                Thread {
-                    Shell.autoConnect(requireContext())
-                    view.post { if (isAdded) render() }
-                }.start()
-            } else {
-                AdbDialog.show(requireContext()) { render() }
+            if (Shell.connected()) {
+                android.widget.Toast.makeText(requireContext(), "已经连着手机了", android.widget.Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
             }
+            // 不管配没配过，先真的去连一次（端口会变，mDNS 比记下来的地址靠谱）；
+            // 连不上再决定是「填配对码」还是「告诉你为什么连不上」。
+            tailA11y.text = "连接中…"
+            android.widget.Toast.makeText(requireContext(), "正在连接手机…", android.widget.Toast.LENGTH_SHORT).show()
+            val appCtx = requireContext().applicationContext
+            Thread {
+                val ok = Shell.autoConnect(appCtx)
+                view.post {
+                    if (!isAdded) return@post
+                    tailA11y.text = if (ok) "已连接" else "去连接"
+                    render()
+                    if (!ok) {
+                        if (!p.pairedBefore) AdbDialog.show(requireContext()) { render() }
+                        else AdbHelp.show(requireContext(), Shell.lastReason) { render() }
+                    }
+                }
+            }.start()
         }
 
         view.findViewById<View>(R.id.row_battery).setOnClickListener {

@@ -54,14 +54,19 @@ class HomeFragment : Fragment(R.layout.fragment_home) {
                 val pp = Prefs.of(requireContext())
                 // 配过一次就不再弹配对框：钥匙已经在 App 私有目录里，这里只需要「连」
                 if (!Shell.connected()) {
-                    if (!pp.pairedBefore) {
-                        AdbDialog.show(requireContext()) { render() }
-                    } else {
-                        Thread {
-                            Shell.autoConnect(requireContext())
-                            view.post { if (isAdded) render() }
-                        }.start()
-                    }
+                    val appCtx = requireContext().applicationContext
+                    android.widget.Toast.makeText(requireContext(), "正在连接手机…", android.widget.Toast.LENGTH_SHORT).show()
+                    Thread {
+                        val ok = Shell.autoConnect(appCtx)
+                        view.post {
+                            if (!isAdded) return@post
+                            render()
+                            if (!ok) {
+                                if (!pp.pairedBefore) AdbDialog.show(requireContext()) { render() }
+                                else AdbHelp.show(requireContext(), Shell.lastReason) { render() }
+                            }
+                        }
+                    }.start()
                 }
             } else {
                 RunnerService.stop(requireContext())
