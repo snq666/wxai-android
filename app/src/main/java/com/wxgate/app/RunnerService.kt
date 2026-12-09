@@ -636,6 +636,14 @@ class RunnerService : Service() {
      * 之前只按一次回车就当成功：有时回车被输入法吞掉，字停在框里，用户得自己点发送。
      */
     private fun sendAndConfirm(user: Int, w: Int, h: Int, text: String): Boolean {
+        // 键盘没弹着的时候回车会被聊天页吃掉：先确认键盘真的起来，再发
+        // 注意：切回原输入法后输入法会话是新的，旧会话上的回车会被吞掉。所以这里无条件重开一次键盘。
+        run {
+            sh("input keyevent 4", 8_000, "收起面板")
+            Thread.sleep(180)
+            openKeyboard(user, w, h)
+            Thread.sleep(220)
+        }
         repeat(3) { attempt ->
             sh("input keyevent 66", 10_000, "发送")
             Thread.sleep(430)
@@ -736,7 +744,7 @@ class RunnerService : Service() {
             if (fromChat) Log2.add("[send] 输入栏取样拿到的是聊天内容（${'$'}peek），忽略")
             // 暂时关掉「你在打字」的保护：OCR 取样带横跨聊天区，误判率太高，导致一条都不回。
             if (false && peek.length in 2..40 && peek.any { it.isLetter() } && !looksLikeTime && !fromChat) {
-                Log2.add("[send] 输入框里有字（$peek），可能你在打字，这轮先不动")
+                Log2.add("[send] 输入框里有字（${peek}），可能你在打字，这轮先不动")
                 userBusy = true
                 restoreIme(p)
                 return false
