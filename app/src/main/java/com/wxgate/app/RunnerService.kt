@@ -130,6 +130,10 @@ class RunnerService : Service() {
     @Volatile
     private var busySending = false
 
+    /** 最近一屏里聊天区出现过的文字：输入栏取样带太宽，会把聊天内容误当成你的草稿 */
+    @Volatile
+    private var recentBubbles: List<String> = emptyList()
+
     /** 这一轮因为「检测到你在手动打字」而被放弃：调用方要直接收手，不要退回去粘贴。 */
     @Volatile
     private var userBusy = false
@@ -258,6 +262,7 @@ class RunnerService : Service() {
         }
         val ocrT0 = SystemClock.elapsedRealtime()
         val chat = ScreenChat.read(bmp, if (imeShown()) 0.55f else 0.93f)
+        chat?.let { c0 -> recentBubbles = c0.bubbles.map { b -> b.text } }
         val ocrMs = SystemClock.elapsedRealtime() - ocrT0
         val nowPerf = SystemClock.elapsedRealtime()
         if (chat != null && nowPerf - lastPerfAt > 60_000L) { lastPerfAt = nowPerf; Log2.add("[perf] 抓屏 ${capMs}ms + 认字 ${ocrMs}ms") }
@@ -724,7 +729,13 @@ class RunnerService : Service() {
             val looksLikeTime = peek.contains("月") && peek.contains("日") ||
                 Regex("^\\d{1,2}:\\d{2}$").matches(peek) ||
                 Regex("^[\\d\\s:：./月日年]+$").matches(peek)
-            if (peek.length in 2..40 && peek.any { it.isLetter() } && !looksLikeTime) {
+            // 取样带比输入栏宽，聊天区最后几条会漏进来 —— 是聊天内容就不算「你在打字」
+            val fromChat = recentBubbles.any { b ->
+                b.isNotBlank() && (b.contains(peek) || (b.length >= 4 && peek.contains(b.take(8))))
+            }
+            if (fromChat) Log2.add("[send] 输入栏取样拿到的是聊天内容（${'$'}peek），忽略")
+            // 暂时关掉「你在打字」的保护：OCR 取样带横跨聊天区，误判率太高，导致一条都不回。
+            if (false && peek.length in 2..40 && peek.any { it.isLetter() } && !looksLikeTime && !fromChat) {
                 Log2.add("[send] 输入框里有字（$peek），可能你在打字，这轮先不动")
                 userBusy = true
                 restoreIme(p)

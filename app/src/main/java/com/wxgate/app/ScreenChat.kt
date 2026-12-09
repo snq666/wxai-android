@@ -77,8 +77,9 @@ object ScreenChat {
         val bmp = decode(png) ?: return ""
         val h = bmp.height
         return try {
-            val y0 = (h * 0.552f).toInt()
-            val band = Bitmap.createBitmap(bmp, 0, y0, bmp.width, (h * 0.062f).toInt())
+            // 输入栏在键盘正上方，位置随键盘高度浮动：取 0.56~0.68 这一条（够宽，能盖住大多数输入法高度）
+            val y0 = (h * 0.56f).toInt()
+            val band = Bitmap.createBitmap(bmp, 0, y0, bmp.width, (h * 0.12f).toInt())
             val small = Bitmap.createScaledBitmap(
                 band, (band.width * 0.72f).toInt(), (band.height * 0.72f).toInt(), true
             )
