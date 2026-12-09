@@ -80,7 +80,7 @@ class RunnerService : Service() {
         fun lookOnce(ctx: Context): String {
             if (!Shell.connected()) return "还没连上手机（设置 → 连接手机）"
             if (!Shell.granted()) return "还没连上手机（设置 → 连接手机）"
-            val focus = Shell.text("dumpsys window 2>/dev/null | grep -m1 mCurrentFocus").trim()
+            val focus = Shell.text("dumpsys window 2>/dev/null").lines().firstOrNull { it.contains("mCurrentFocus=") }?.substringAfter("mCurrentFocus=")?.trim()?.takeIf { it.isNotEmpty() && it != "null" } ?: ""
             val png = ScreenChat.capture() ?: return "截屏失败"
             val bmp = ScreenChat.decode(png) ?: return "图片解码失败"
             val ime = Shell.text("dumpsys input_method 2>/dev/null | grep -m1 mInputShown").contains("true")
@@ -221,7 +221,7 @@ class RunnerService : Service() {
             return 5000
         }
 
-        val focus = Shell.text("dumpsys window 2>/dev/null | grep -m1 mCurrentFocus")
+        val focus = Shell.text("dumpsys window 2>/dev/null").lines().firstOrNull { it.contains("mCurrentFocus=") }?.substringAfter("mCurrentFocus=")?.trim()?.takeIf { it.isNotEmpty() && it != "null" } ?: ""
         wxInFront = focus.contains(WxTree.WECHAT_PKG)
         if (!wxInFront) {
             trace("前台不是微信：" + focus.trim().take(70))
@@ -490,7 +490,7 @@ class RunnerService : Service() {
     }
 
     private fun sameChatBeforeSending(user: Int, title: String): Boolean {
-        val focus = Shell.text("dumpsys window 2>/dev/null | grep -m1 mCurrentFocus", 6_000)
+        val focus = Shell.text("dumpsys window 2>/dev/null").lines().firstOrNull { it.contains("mCurrentFocus=") }?.substringAfter("mCurrentFocus=")?.trim()?.takeIf { it.isNotEmpty() && it != "null" } ?: ""
         if (!focus.contains(WxTree.WECHAT_PKG)) return false
         val currentUser = Regex("""u(\d+)\s+""").find(focus)?.groupValues?.get(1)?.toIntOrNull() ?: 0
         if (currentUser != user) return false

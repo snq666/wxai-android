@@ -168,6 +168,17 @@ object Shell {
                 state = "已连接 $host:$port"
                 Log2.add("[adb] 已连接 $host:$port")
                 runCatching { Prefs.of(ctx).paired = true }
+                // 探一下：握手成功但通道是死的（换网/重连常见），这时得判失败，不能装作连上了
+                val probe = run("id -u", 6_000).text.trim()
+                if (probe.isEmpty() || probe == "-1") {
+                    live = false
+                    state = "连接通了但没响应"
+                    lastReason = "握手成功了，但命令没有任何返回。多半是网络刚换过；我会自动再试一次。"
+                    Log2.add("[adb] 连上但没有回显，判为失败")
+                    runCatching { mgr?.disconnect() }
+                    return false
+                }
+                Log2.add("[adb] 通道正常（id -u = $probe）")
             } else {
                 live = false
                 state = "连接失败：手机没允许"
@@ -312,8 +323,14 @@ object Shell {
      * 读到标记就收工 —— 否则每条命令都要卡到超时。
      */
     fun run(cmd: String, timeoutMs: Long = 20_000): Out {
-        val m = mgr ?: return Out(-1, ByteArray(0))
-        if (!m.isConnected) return Out(-1, ByteArray(0))
+        // 连接断了就别装作成功：以前这里静默返回空串，引擎就以为「读屏结果是空」，
+        // 表现成「一条都不回」「前台不是微信：」后面什么都没有。
+        val m = mgr
+        if (m == null || !m.isConnected) {
+            live = false
+            lastReason = "连接断了，正在重连"
+            return Out(-1, ByteArray(0))
+        }
         val marker = "__WXDONE__"
         val buf = ByteArrayOutputStream()
         val done = CountDownLatch(1)
