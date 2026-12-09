@@ -27,11 +27,16 @@ class TypeIme : InputMethodService() {
 
     companion object {
         const val ACTION_TYPE = "com.wxgate.app.action.TYPE"
+        const val ACTION_ENTER = "com.wxgate.app.action.ENTER"
         const val ID = "com.wxgate.app/.TypeIme"
 
         /** 最近一次提交是否真的把字打下去了（0 = 还没开始，>0 = 已提交的字数）。 */
         @Volatile
         var committed = 0
+
+        /** 最近一次「由输入法自己按发送」是否被编辑器接受了。 */
+        @Volatile
+        var enterOk = false
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -39,6 +44,11 @@ class TypeIme : InputMethodService() {
 
     private val recv = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context, intent: Intent) {
+            // 让输入法自己按发送键：TypeIme 停在前台时，adb 的 ENTER 会被 IME 窗口吞掉
+            if (intent.action == ACTION_ENTER) {
+                pressSend()
+                return
+            }
             val b64 = intent.getStringExtra("b64") ?: return
             val text = try {
                 String(Base64.decode(b64, Base64.NO_WRAP), Charsets.UTF_8)
@@ -52,6 +62,7 @@ class TypeIme : InputMethodService() {
     override fun onCreate() {
         super.onCreate()
         val f = IntentFilter(ACTION_TYPE)
+        f.addAction(ACTION_ENTER)
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(recv, f, Context.RECEIVER_EXPORTED)
         else registerReceiver(recv, f)
     }
@@ -77,6 +88,32 @@ class TypeIme : InputMethodService() {
         v.textSize = 12f
         v.setPadding(28, 20, 28, 20)
         return v
+    }
+
+    /** 用 IME 自己的身份触发「发送」：先试编辑器动作，再退回真按一次回车。 */
+    private fun pressSend() {
+        val c = conn ?: currentInputConnection
+        if (c == null) { enterOk = false; return }
+        main.post {
+            try {
+                c.performEditorAction(EditorInfo.IME_ACTION_SEND)
+                enterOk = true
+            } catch (_: Exception) {
+                enterOk = false
+            }
+            if (!enterOk) {
+                enterOk = sendEnter(c)
+            }
+        }
+    }
+
+    private fun sendEnter(c: android.view.inputmethod.InputConnection): Boolean = try {
+        val ev = android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_ENTER)
+        c.sendKeyEvent(ev)
+        c.sendKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.KEYCODE_ENTER))
+        true
+    } catch (_: Exception) {
+        false
     }
 
     private fun typeOut(text: String) {

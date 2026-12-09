@@ -149,6 +149,7 @@ object Shell {
     }
 
     /** 连接调试端口（「无线调试」页上显示的 IP:端口）。第一次连手机可能弹「允许调试」。 */
+    @Synchronized
     fun connect(ctx: Context, host: String, port: Int): Boolean {
         if (live && this.host == host && this.port == port) {
             state = "已连接 $host:$port"
@@ -193,6 +194,7 @@ object Shell {
         }
     }
 
+    @Synchronized
     fun disconnect() {
         try {
             mgr?.disconnect()
@@ -220,6 +222,7 @@ object Shell {
     }
 
     /** 掉线后用上次记住的地址自动重连（Wi-Fi 变化/进程重启/手机重连都走这条）。 */
+    @Synchronized
     fun ensureConnected(ctx: Context): Boolean {
         if (connected()) return true
         val p = Prefs.of(ctx)
@@ -234,6 +237,7 @@ object Shell {
      * 用户看到的就是「一直转圈」。mDNS 是手机自己在广播，通常几百毫秒就回来了。
      * 失败时把原因写进 [lastReason]，界面直接显示给用户看，不要留「点了没反应」。
      */
+    @Synchronized
     fun autoConnect(ctx: Context): Boolean {
         if (connected()) return true
         lastReason = ""

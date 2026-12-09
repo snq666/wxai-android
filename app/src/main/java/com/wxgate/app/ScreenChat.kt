@@ -253,4 +253,87 @@ object ScreenChat {
         // 用「文字右边缘贴近屏幕右侧」兜底 —— 微信把自己的消息靠在右边、对方的靠在左边。
         return green > 40 || (green == 0 && ln.r > bmp.width * 0.80)
     }
+
+    /**
+     * 找「输入栏」这条浅色长条，返回 intArrayOf(中心x, 中心y, 左边缘, 右边缘)。
+     * 判据：一行里最长的连续近白像素段，宽度落在 0.55w..0.92w（太短是气泡，太长是底部手势白条）。
+     * 输入栏永远在气泡下面，所以取「最靠下」的那一条。
+     */
+    fun inputPill(png: ByteArray): IntArray? {
+        val bmp = decode(png) ?: return null
+        val w = bmp.width
+        val h = bmp.height
+        val minLen = (w * 0.55).toInt()
+        val maxLen = (w * 0.92).toInt()
+        var bestLen = 0
+        var bestY = 0
+        var bestL = 0
+        var y = (h * 0.55).toInt()
+        val yEnd = (h * 0.995).toInt()
+        while (y < yEnd) {
+            var run = 0
+            var startX = -1
+            var rowBest = 0
+            var rowL = 0
+            var x = 0
+            while (x < w) {
+                val c = bmp.getPixel(x, y)
+                val r = (c shr 16) and 0xFF
+                val g = (c shr 8) and 0xFF
+                val b = c and 0xFF
+                val light = r > 243 && g > 243 && b > 243 &&
+                    Math.abs(r - g) < 8 && Math.abs(g - b) < 8
+                if (light) {
+                    if (startX < 0) startX = x
+                    run += 3
+                } else {
+                    if (run > rowBest) {
+                        rowBest = run
+                        rowL = startX
+                    }
+                    run = 0
+                    startX = -1
+                }
+                x += 3
+            }
+            if (run > rowBest) {
+                rowBest = run
+                rowL = startX
+            }
+            if (rowBest in minLen..maxLen && rowL > (w * 0.02).toInt()) {
+                bestLen = rowBest
+                bestY = y
+                bestL = rowL
+            }
+            y += 3
+        }
+        if (bestLen < minLen) return null
+        return intArrayOf(bestL + bestLen / 2, bestY, bestL, bestL + bestLen)
+    }
+
+    /** 底部是不是首页的四宫格 tab 栏（微信/通讯录/发现/我）。 */
+    fun bottomTabs(png: ByteArray): Boolean {
+        val bmp = decode(png) ?: return false
+        val w = bmp.width
+        val h = bmp.height
+        val y0 = (h * 0.93f).toInt().coerceIn(0, h - 2)
+        val hh = (h - y0).coerceAtLeast(2)
+        val band = try {
+            Bitmap.createBitmap(bmp, 0, y0, w, hh)
+        } catch (e: Throwable) {
+            return false
+        }
+        val small = Bitmap.createScaledBitmap(
+            band,
+            (w * 0.5f).toInt().coerceAtLeast(8),
+            (hh * 0.5f).toInt().coerceAtLeast(4),
+            true
+        )
+        val t = try {
+            Tasks.await(recognizer.process(InputImage.fromBitmap(small, 0)), 8, TimeUnit.SECONDS).text
+        } catch (e: Throwable) {
+            ""
+        }
+        return t.contains("通讯录") || t.contains("发现") || t.contains("微信")
+    }
 }

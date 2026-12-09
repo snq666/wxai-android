@@ -675,15 +675,18 @@ class RunnerService : Service() {
         return false
     }
     private fun looksSent(text: String): Boolean {
+        // 判「发出去」= 这段文字在整屏上出现过，且输入栏里已经没有它。
+        // 不能只比自己气泡：气泡会被裁切、绿泡颜色判定偶尔失手，误报「没发出去」会导致重复回复。
+        val key = text.filter { it.isLetterOrDigit() }.take(12)
         val png = ScreenChat.capture() ?: return false
         val bmp = ScreenChat.decode(png) ?: return false
-        val chat = ScreenChat.read(bmp, if (imeShown()) 0.55f else 0.93f) ?: return false
-        val key = text.filter { it.isLetterOrDigit() }.take(10)
-        if (key.length >= 3) {
-            return chat.bubbles.any { it.mine && it.text.filter { c -> c.isLetterOrDigit() }.contains(key) }
+        val full = ScreenChat.allText(bmp).filter { it.isLetterOrDigit() }
+        val bar = ScreenChat.inputBarText(png).filter { it.isLetterOrDigit() }
+        if (key.length >= 2) {
+            if (!bar.contains(key) && full.contains(key)) return true
+            return bar.isEmpty()
         }
-        // 太短没法比对内容：退化成「输入栏空了就算发出去」
-        return imeShown() && ScreenChat.inputBarText(png).isBlank()
+        return bar.isEmpty()
     }
 
     /** 发完把输入状态收干净：键盘不收，对面会一直显示「对方正在输入…」。 */
