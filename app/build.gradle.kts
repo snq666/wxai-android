@@ -11,8 +11,8 @@ android {
         applicationId = "com.wxgate.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 80
-        versionName = "7.16"
+        versionCode = 81
+        versionName = "7.17"
     }
 
     val upgradeKeystore = providers.environmentVariable("WXAI_SIGNING_STORE").orNull

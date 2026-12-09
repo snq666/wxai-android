@@ -38,8 +38,14 @@ object VoiceSender {
             return false
         }
 
-        val cx = w / 2
-        val cy = (h * 0.955f).toInt()
+        val png = ScreenChat.capture()
+        val pill = png?.let { ScreenChat.inputPill(it) }
+        if (pill == null) {
+            Log2.add("[voice] 没找到输入栏，改成打字")
+            return false
+        }
+        val cx = pill[0]
+        val cy = pill[1]
 
         // 1. 从文字模式切到语音模式（点左下角那个语音图标，键盘会收起来）
         if (!ensureVoiceMode(cx, cy)) {
@@ -72,8 +78,10 @@ object VoiceSender {
         Thread.sleep(200)
         if (cachedMode) return true
 
-        for (x in intArrayOf(96, 128, 72)) {
-            Shell.run("input tap $x $cy", 6_000L)
+        val pill = rePill() ?: return false
+        val iconX = (pill[2] + 40).coerceAtLeast(24)
+        for (attempt in 0 until 2) {
+            Shell.run("input tap $iconX $cy", 6_000L)
             Thread.sleep(450)
             // 语音模式下点中间不会弹键盘
             Shell.run("input tap $cx $cy", 6_000L)
@@ -90,8 +98,12 @@ object VoiceSender {
     }
 
     private fun tapToggle(w: Int, h: Int) {
-        Shell.run("input tap 96 ${(h * 0.955f).toInt()}", 6_000L)
+        val pill = rePill() ?: return
+        val iconX = (pill[2] + 40).coerceAtLeast(24)
+        Shell.run("input tap $iconX ${pill[1]}", 6_000L)
     }
+
+    private fun rePill(): IntArray? = ScreenChat.capture()?.let { ScreenChat.inputPill(it) }
 
     private fun imeShown(): Boolean =
         Shell.text("dumpsys input_method | grep -m1 mInputShown", 8_000L).contains("true")

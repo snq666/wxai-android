@@ -543,21 +543,20 @@ class RunnerService : Service() {
     private fun openKeyboard(user: Int, w: Int, h: Int): Boolean {
         if (imeShown()) return true
         ensureTextMode(w, h)
-        for (ratio in doubleArrayOf(0.972, 0.962, 0.955, 0.985)) {
+        repeat(2) { round ->
+            val png = ScreenChat.capture()
+            val pill = png?.let { ScreenChat.inputPill(it) }
+            if (pill == null) {
+                Log2.add("[send] 屏幕上没找到输入框" + if (round == 0) "，收一次面板再来" else "")
+                if (round == 0) { sh("input keyevent 4", 8_000, "收起面板"); Thread.sleep(240) }
+                return@repeat
+            }
             // 微信的输入框对「瞬间点击」不敏感，用 90ms 的原地 swipe 才稳定触发
-            sh("input swipe ${w / 2} ${(h * ratio).toInt()} ${w / 2} ${(h * ratio).toInt()} 90", 10_000, "点输入框")
+            sh("input swipe ${pill[0]} ${pill[1]} ${pill[0]} ${pill[1]} 90", 10_000, "点输入框")
             if (waitIme()) return true
-            Thread.sleep(160)
+            Thread.sleep(180)
         }
-        // 还有一种情况：表情面板或「+」面板正开着，键盘被顶掉了 —— 收一次面板再点一次
-        sh("input keyevent 4", 8_000, "收起面板")
-        Thread.sleep(260)
-        for (ratio in doubleArrayOf(0.972, 0.962)) {
-            sh("input swipe ${w / 2} ${(h * ratio).toInt()} ${w / 2} ${(h * ratio).toInt()} 90", 10_000, "再点输入框")
-            if (waitIme()) return true
-            Thread.sleep(200)
-        }
-        Log2.add("[send] 键盘没弹出（连面板都收了还是不行）")
+        Log2.add("[send] 键盘没弹出来，这轮不动")
         return false
     }
 
@@ -568,8 +567,10 @@ class RunnerService : Service() {
     private fun ensureTextMode(w: Int, h: Int) {
         val png = ScreenChat.capture() ?: return
         if (!ScreenChat.holdToTalk(png)) return
-        val y = (h * 0.966).toInt()
-        sh("input swipe 77 $y 77 $y 90", 10_000, "切回键盘")
+        val pill = ScreenChat.inputPill(png)
+        val x = if (pill != null) (pill[2] - 34).coerceAtLeast(24) else (w * 0.055).toInt()
+        val y = pill?.get(1) ?: (h * 0.966).toInt()
+        sh("input swipe $x $y $x $y 90", 10_000, "切回键盘")
         Thread.sleep(340)
         Log2.add("[send] 输入栏是「按住说话」，已切回键盘")
     }
