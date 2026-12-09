@@ -69,6 +69,26 @@ object ScreenChat {
         }
     }
 
+    /**
+     * 键盘弹着时，输入栏（键盘正上方那条）里现在写着什么。
+     * 用来避免「AI 把你自己正在打的草稿清掉」：框里有字又不是我们放的，就让这一轮先等着。
+     */
+    fun inputBarText(png: ByteArray): String {
+        val bmp = decode(png) ?: return ""
+        val h = bmp.height
+        return try {
+            val y0 = (h * 0.552f).toInt()
+            val band = Bitmap.createBitmap(bmp, 0, y0, bmp.width, (h * 0.062f).toInt())
+            val small = Bitmap.createScaledBitmap(
+                band, (band.width * 0.72f).toInt(), (band.height * 0.72f).toInt(), true
+            )
+            val r = Tasks.await(recognizer.process(InputImage.fromBitmap(small, 0)), 8, TimeUnit.SECONDS)
+            r.text.replace(" ", "").replace("\n", "").trim()
+        } catch (e: Throwable) {
+            ""
+        }
+    }
+
     /** 整屏文字（配对码这类系统界面用），返回所有行拼成的文本 */
     fun allText(bitmap: Bitmap): String {
         val scale = 0.8f

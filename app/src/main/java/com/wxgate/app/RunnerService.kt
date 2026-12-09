@@ -54,6 +54,8 @@ class RunnerService : Service() {
         /** 立刻跑一轮，不用等心跳。 */
         fun wake() {
             instance?.let { s ->
+                // 正在打字/发送时不要打断：一打断就会出现「字停在输入框里没发出去」
+                if (s.busySending) return
                 try {
                     s.worker.interrupt()
                 } catch (_: Throwable) {
@@ -123,6 +125,14 @@ class RunnerService : Service() {
 
     /** 输入框里是不是还有我们粘进去、没发出去的字。只有这种时候才需要清空。 */
     private var boxDirty = false
+
+    /** 正在执行「点输入框 → 打字 → 发送」这一整段：这段期间外部广播不许打断。 */
+    @Volatile
+    private var busySending = false
+
+    /** 这一轮因为「检测到你在手动打字」而被放弃：调用方要直接收手，不要退回去粘贴。 */
+    @Volatile
+    private var userBusy = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -525,7 +535,15 @@ class RunnerService : Service() {
             if (waitIme()) return true
             Thread.sleep(160)
         }
-        Log2.add("[send] 键盘没弹出（四次都没点上输入框）")
+        // 还有一种情况：表情面板或「+」面板正开着，键盘被顶掉了 —— 收一次面板再点一次
+        sh("input keyevent 4", 8_000, "收起面板")
+        Thread.sleep(260)
+        for (ratio in doubleArrayOf(0.972, 0.962)) {
+            sh("input swipe ${w / 2} ${(h * ratio).toInt()} ${w / 2} ${(h * ratio).toInt()} 90", 10_000, "再点输入框")
+            if (waitIme()) return true
+            Thread.sleep(200)
+        }
+        Log2.add("[send] 键盘没弹出（连面板都收了还是不行）")
         return false
     }
 
@@ -554,12 +572,24 @@ class RunnerService : Service() {
 
     /** 复制到剪贴板 → 点输入框 → 等键盘真的弹出来 → 清空并粘贴 → 停一会装作在打字 → 发送。 */
     private fun typeAndSend(user: Int, w: Int, h: Int, text: String, keyboardReady: Boolean = false): Boolean {
+        busySending = true
+        try {
+            return typeAndSendInner(user, w, h, text, keyboardReady)
+        } finally {
+            busySending = false
+        }
+    }
+
+    private fun typeAndSendInner(user: Int, w: Int, h: Int, text: String, keyboardReady: Boolean = false): Boolean {
         // 首选：临时把输入法换成我们自己的 TypeIme，让它 commitText 逐字敲进去 —— 对面看到的是真人打字。
+        userBusy = false
         if (typeByIme(user, w, h, text)) {
             boxDirty = false
             Thread.sleep(Random.nextLong(150, 260))
             return true
         }
+        // 发现是你在打字：直接放弃这一轮，绝不能拿粘贴去盖掉你的草稿
+        if (userBusy) return false
 
         // 回落：剪贴板粘贴。
         // 对面在微信里只能看到「对方正在输入…」，看不到我们输入框里的字；
@@ -590,11 +620,64 @@ class RunnerService : Service() {
         // 字进去之后一直补按键，再按字数停一会儿：对面的「对方正在输入…」从头亮到尾
         keepTyping((text.length * Random.nextLong(28, 45)).coerceIn(400L, 1500L))
 
-        sh("input keyevent 66", 10_000, "发送")
+        val sent = sendAndConfirm(user, w, h, text)
+        endTyping()
+        if (!sent) Log2.add("[send] 粘贴这条路也没发出去，下一轮再试")
+        return sent
+    }
+
+    /**
+     * 按回车发送，然后**回读屏幕确认到底发出去没有**。
+     * 之前只按一次回车就当成功：有时回车被输入法吞掉，字停在框里，用户得自己点发送。
+     */
+    private fun sendAndConfirm(user: Int, w: Int, h: Int, text: String): Boolean {
+        repeat(3) { attempt ->
+            sh("input keyevent 66", 10_000, "发送")
+            Thread.sleep(430)
+            if (looksSent(text)) {
+                if (attempt > 0) Log2.add("[send] 第 ${attempt + 1} 次回车才发出去")
+                return true
+            }
+            Log2.add("[send] 第 ${attempt + 1} 次回车没动静，重来")
+            // 输入法可能已经把键盘收掉了：重新点开输入框再回车
+            openKeyboard(user, w, h)
+            Thread.sleep(240)
+        }
+        // 回车一直不吃：多半是键盘没起来，或者被「+」面板/表情面板顶掉了（点输入栏右侧会点到「+」）
+        sh("input keyevent 4", 8_000, "收起面板")
+        Thread.sleep(240)
+        if (openKeyboard(user, w, h)) {
+            sh("input keyevent 66", 10_000, "再回车")
+            Thread.sleep(620)
+            if (looksSent(text)) {
+                Log2.add("[send] 键盘重开后回车才发出去")
+                return true
+            }
+        }
+        // 真发不出去就把我们自己塞进去的字清掉，别留一串残字
+        sh("input keyevent 123", 6_000, "光标到末尾")
+        sh("input keyevent " + "67 ".repeat(60).trim(), 10_000, "清空输入框")
         boxDirty = false
-        // 不再主动收键盘：下一轮抓屏前会统一收，留着它还省掉一次按键等待。
-        Thread.sleep(Random.nextLong(200, 350))
-        return true
+        Log2.add("[send] 没发出去，输入框已清空，下一轮再来")
+        return false
+    }
+    private fun looksSent(text: String): Boolean {
+        val png = ScreenChat.capture() ?: return false
+        val bmp = ScreenChat.decode(png) ?: return false
+        val chat = ScreenChat.read(bmp, if (imeShown()) 0.55f else 0.93f) ?: return false
+        val key = text.filter { it.isLetterOrDigit() }.take(10)
+        if (key.length >= 3) {
+            return chat.bubbles.any { it.mine && it.text.filter { c -> c.isLetterOrDigit() }.contains(key) }
+        }
+        // 太短没法比对内容：退化成「输入栏空了就算发出去」
+        return imeShown() && ScreenChat.inputBarText(png).isBlank()
+    }
+
+    /** 发完把输入状态收干净：键盘不收，对面会一直显示「对方正在输入…」。 */
+    private fun endTyping() {
+        boxDirty = false
+        Thread.sleep(Random.nextLong(180, 320))
+        if (imeShown()) sh("input keyevent 4", 5_000, "收键盘")
     }
     /**
      * 借用输入法逐字敲：把输入法临时切到 TypeIme → 广播正文 → 它用 commitText 一个字一个字打进去
@@ -634,6 +717,21 @@ class RunnerService : Service() {
         }
         Thread.sleep(160)
 
+        // 你正在这个会话里自己打字：这一轮先让开，别把人家的草稿清掉
+        // 只有键盘真的弹着时，这条带子才是输入栏；键盘收起时那是聊天区（会读到对方的气泡）
+        if (!boxDirty && imeShown()) {
+            val peek = ScreenChat.capture()?.let { ScreenChat.inputBarText(it) } ?: ""
+            val looksLikeTime = peek.contains("月") && peek.contains("日") ||
+                Regex("^\\d{1,2}:\\d{2}$").matches(peek) ||
+                Regex("^[\\d\\s:：./月日年]+$").matches(peek)
+            if (peek.length in 2..40 && peek.any { it.isLetter() } && !looksLikeTime) {
+                Log2.add("[send] 输入框里有字（$peek），可能你在打字，这轮先不动")
+                userBusy = true
+                restoreIme(p)
+                return false
+            }
+        }
+
         // 敲之前先把框里可能残留的字删干净：不然新字会插在旧字中间（上一版就出过
         // 「你好呀，今天过得我用输入法…怎么样」这种缝合怪）。
         sh("input keyevent 123", 5_000, "光标到末尾")
@@ -656,16 +754,16 @@ class RunnerService : Service() {
         }
         Thread.sleep(Random.nextLong(150, 300))
 
-        sh("input keyevent 66", 10_000, "发送")
-        boxDirty = false
+        // 回车发送 + 回读屏幕确认（有时回车会被输入法吞掉，字就停在框里）
+        val sent = sendAndConfirm(user, w, h, text)
+        boxDirty = !sent
 
         // 切回原输入法，别把键盘留成我们的空面板
         restoreIme(p)
-        // 顺手收键盘：下一轮抓屏不会被键盘挡住，窗口焦点也稳稳在微信上。
-        // 只在键盘真的开着时才按返回 —— 否则这一下会把聊天页退到会话列表，引擎就再也找不到聊天了。
-        if (imeShown()) sh("input keyevent 4", 5_000, "收键盘")
-        Log2.add("[ime] 逐字敲 ${TypeIme.committed} 字，用了 ${SystemClock.elapsedRealtime() - t0}ms")
-        return true
+        // 发完收键盘：不收的话对面会一直看到「对方正在输入…」
+        endTyping()
+        Log2.add("[ime] 逐字敲 ${TypeIme.committed} 字，用了 ${SystemClock.elapsedRealtime() - t0}ms，${if (sent) "已发出" else "没发出去"}")
+        return sent
     }
 
     /** 把输入法切回用户原来那个。已经在上面或没记录过就什么都不做，重复调用无害。 */
