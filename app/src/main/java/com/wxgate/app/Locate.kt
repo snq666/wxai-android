@@ -48,6 +48,22 @@ object Locate {
                 }
             }
         }
-        return null
+        // 兜底：简体/繁体、相似字经常被认错（文件传输助手 → 文件传輸助手）。
+        // 按「命中字符占比」找最像的一行，够像才点，免得点到别的会话。
+        var best: Triple<Int, Int, Double>? = null
+        for (block in res.textBlocks) {
+            for (ln in block.lines) {
+                val box = ln.boundingBox ?: continue
+                val t = ln.text.trim()
+                if (t.length < 2) continue
+                val hit = want.count { c -> t.contains(c) }
+                val score = hit.toDouble() / want.length
+                if (score < 0.75) continue
+                if (best == null || score > best!!.third) {
+                    best = Triple((box.centerX() * inv).toInt(), (box.centerY() * inv).toInt(), score)
+                }
+            }
+        }
+        return best?.let { it.first to it.second }
     }
 }

@@ -119,6 +119,30 @@ class RunnerService : Service() {
     private var failCount = 0
     private var traceAt = 0L
 
+    /** 上一轮 OCR 时还剩几条对方消息没回；有欠账时不能因为「画面没变」就跳过认字 */
+    private var lastUnanswered = 0
+    private var hbAt = 0L
+
+    /** 「正在聊」窗口：有新消息或刚回完时，往这里推 90 秒，期间按 1.5 秒的节奏巡检 */
+    private var activeUntil = 0L
+
+    /** 上次把「没连上」的原因写进日志的时刻 */
+    private var connectFailAt = 0L
+
+    /** 发送失败重试：同一条消息最多试 3 次，避免偶发键盘没起来就永久吞掉一条 */
+    private var retryKey = ""
+    private var retryCount = 0
+
+    /** 已经想好但还没发出去的回复；重试时直接复用，不再打一次接口 */
+    private var cachedReplyKey = ""
+    private var cachedReply = ""
+
+    /** 默认输入法缓存：一条消息要切两次输入法，每次读 settings 都是一次 shell 往返 */
+    private var imeDefault = ""
+    private var imeDefaultAt = 0L
+    /** 本进程内是否已经确认过能切到 TypeIme（确认过一次就不再重复校验） */
+    private var imeVerified = false
+
     /** 本轮生效的最短间隔与随机浮动，每次回复后重新抽一次。 */
     private var minIntervalSec = 8
     private var jitterMs = 0L
@@ -190,6 +214,18 @@ class RunnerService : Service() {
                 if (p.enabled && !Shell.connected()) Shell.autoConnect(this)
                 if (p.enabled && Shell.granted()) {
                     sleep = tick(p)
+                    connectFailAt = 0L
+                } else if (p.enabled) {
+                    // 没连上时绝不能跟着心跳一起睡 30 秒：用户看到的就是「一条都不回、屏幕没反应」。
+                    // 每 2.5 秒重试一次连接，并且每 15 秒把原因写进日志（界面上也看得到）。
+                    sleep = 2_500L
+                    val nowc = SystemClock.elapsedRealtime()
+                    if (nowc - connectFailAt > 15_000L) {
+                        connectFailAt = nowc
+                        val why = Shell.lastReason.ifBlank { Shell.state }
+                        Log2.add("[adb] 还没连上：${why.replace("\n", " ").take(80)}")
+                        Notif.update(this)
+                    }
                 }
             } catch (e: Throwable) {
                 Log2.add("[run] ${e.javaClass.simpleName}: ${e.message}")
@@ -220,16 +256,27 @@ class RunnerService : Service() {
         }
 
         val pm = getSystemService(PowerManager::class.java)
+        // 巡检节奏分两种：正在聊的时候 1.5 秒看一次屏，闲下来才退到「心跳」那么久（默认 30 秒）。
+        // 以前不分场合一律按心跳走，聊到一半一条消息能被拖到半分钟后才看见，表现就是「不回了」。
+        val activeChat = nowT < activeUntil
+        val idleMs = (p.heartbeatSec.coerceAtLeast(3) * 1000L).coerceIn(3_000L, 60_000L)
+        val pauseMs = if (activeChat) 1_500L else idleMs
         if (!pm.isInteractive) {
             trace("屏幕灭着")
-            return 5000
+            return pauseMs
         }
 
         val focus = Shell.text("dumpsys window 2>/dev/null").lines().firstOrNull { it.contains("mCurrentFocus=") }?.substringAfter("mCurrentFocus=")?.trim()?.takeIf { it.isNotEmpty() && it != "null" } ?: ""
         wxInFront = focus.contains(WxTree.WECHAT_PKG)
+        // 每 30 秒留一条心跳：日志里长时间空白时，能立刻分清「引擎死了」还是「画面没变在跳过」
+        val nowHb = SystemClock.elapsedRealtime()
+        if (nowHb - hbAt > 30_000L) {
+            hbAt = nowHb
+            Log2.add("[s] 心跳 前台=" + (if (wxInFront) "微信" else "其他") + " 已回${p.replyCount} 欠${lastUnanswered} 连" + (if (Shell.connected()) "着" else "断了") + " 节奏=" + (if (activeChat) "聊天1.5s" else "空闲${idleMs / 1000}s"))
+        }
         if (!wxInFront) {
             trace("前台不是微信：" + focus.trim().take(70))
-            return 5000
+            return pauseMs
         }
 
         val user = Regex("""u(\d+)\s+""").find(focus)?.groupValues?.get(1)?.toIntOrNull() ?: 0
@@ -249,9 +296,13 @@ class RunnerService : Service() {
             return 2000
         }
         // 画面没变就跳过 OCR。屏幕 1 秒看一次也不心疼，因为没变化时几乎不耗 CPU。
+        // 但如果上一轮还欠着一条没回，就必须继续认字重试 —— 否则一条偶发失败会静默拖成「再也不回」。
         val screenHash = png.contentHashCode()
-        if (screenHash == lastScreenHash && debugText == null && debugAsk == null && !forceNext) {
-            return 500
+        if (screenHash == lastScreenHash && lastUnanswered <= 0 &&
+            debugText == null && debugAsk == null && !forceNext
+        ) {
+            // 画面一个字都没变：正在聊也别一秒抓一次屏了，退到聊天节奏；闲置就等到心跳
+            return if (activeChat) 1_600L else pauseMs
         }
         lastScreenHash = screenHash
 
@@ -332,26 +383,41 @@ class RunnerService : Service() {
             Log2.add("[s] ${chat.title} 对方$otherCount 已回${p.replyCount} 共${chat.bubbles.size}条 键盘${if (imeShown()) "开" else "关"}")
         }
         // 第一次跑（刚装好 / 刚清过数据）先只记住进度，不去追几小时前的旧消息。
-        if (!forceNext && ((p.lastKey.isEmpty() && p.replyCount == 0) || p.replyTitle != chat.title.trim())) {
+        // 注意：只有「从来没记录过」才算首次。以前只要 OCR 把标题多认/少认一个字
+        // （大号 → 大号A）就重设基线，那条正在等的消息被直接吞掉，表现就是「聊着聊着突然不回了」。
+        if (!forceNext && p.replyTitle.isEmpty() && p.replyCount == 0) {
             p.lastKey = key
             p.lastKeyNorm = norm
             p.lastKeyAt = now0
             p.replyCount = otherCount
             p.replyTitle = chat.title.trim()
+            lastUnanswered = 0
             trace("先记住当前进度，不追旧消息")
             return 1500
+        }
+        // 真的换了会话说（标题对不上且不像同一个名字）：只同步进度，不清判重 key，
+        // 这样新会话里刚来的那条仍然算新消息，不会被基线吞掉。
+        if (!forceNext && !sameTitle(p.replyTitle, chat.title)) {
+            Log2.add("[s] 换了会话：${p.replyTitle} → ${chat.title.trim()}，同步进度")
+            p.replyTitle = chat.title.trim()
+            p.replyCount = otherCount
+            lastUnanswered = 0
+            return 900
         }
 
         // 是不是「新消息」：对方条数变多，或者最后一句的**正文**变了，都算。
         // 用去标点版比较：OCR 每次都会多认或少认几个「?」「。」，拿原字符串比会永远判成新消息。
         val unanswered = otherCount - p.replyCount
+        lastUnanswered = unanswered.coerceAtLeast(0)
         val isNew = forceNext || unanswered > 0 ||
                 (norm.length >= 2 && norm != p.lastKeyNorm)
         if (!forceNext) {
             if (!isNew) {
                 trace("这句刚回过")
-                return 600
+                return if (activeChat) 1_500L else pauseMs
             }
+            // 有新消息：进入「正在聊」窗口，接下来 90 秒每 1.5 秒看一眼
+            activeUntil = now0 + 90_000L
             if (newSeenAt == 0L) newSeenAt = now0
             if (now0 < noReplyUntil) {
                 trace("刚回完，等一下")
@@ -411,6 +477,10 @@ class RunnerService : Service() {
         val text = if (dbg != null) {
             Log2.add("[dbg] 测试发送：${dbg.take(30)}")
             dbg
+        } else if (key.isNotEmpty() && cachedReplyKey == key && cachedReply.isNotEmpty()) {
+            // 上一轮想好了但没发出去：直接复用，别为同一句再打一次接口
+            Log2.add("[send] 复用上一轮想好的回复，不再打接口")
+            cachedReply
         } else {
             var outcome: ApiClient.Outcome? = null
             val asker = Thread {
@@ -455,6 +525,8 @@ class RunnerService : Service() {
             return 1000L
         }
         Log2.add("[ai] ${chat.title} ← ${text.take(40)}")
+        cachedReplyKey = key
+        cachedReply = text
         val t1 = SystemClock.elapsedRealtime()
         // 语音回复：短句才发语音，太长的还是打字（免得按住几十秒）
         val useVoice = p.voiceReply && text.length <= p.voiceLenMax
@@ -477,6 +549,12 @@ class RunnerService : Service() {
             lastSentText = text
             noReplyUntil = SystemClock.elapsedRealtime() + 1_200L
             lastReplyAt = SystemClock.elapsedRealtime()
+            retryKey = ""
+            retryCount = 0
+            cachedReplyKey = ""
+            cachedReply = ""
+            lastUnanswered = 0
+            activeUntil = SystemClock.elapsedRealtime() + 90_000L
             // 每回一条都换一个新的随机间隔，别让人看出「每 8 秒准点回一次」
             minIntervalSec = p.minIntervalSec
             jitterMs = Random.nextLong(0L, (minIntervalSec * 120L).coerceAtLeast(400L))
@@ -490,15 +568,26 @@ class RunnerService : Service() {
             }
         } else {
             Log2.add("[send] 粘贴或发送失败")
-            // 没发出去也要记一笔：否则下一轮又把同一句当新消息再回一遍，
-            // 半小时能刷出十几条重复消息。漏回一条的代价远小于刷屏。
+            if (retryKey == key) retryCount++ else {
+                retryKey = key
+                retryCount = 1
+            }
+            if (retryCount < 3) {
+                // 键盘偶发弹不出来、或者刚切完输入法——这类是瞬时的，重试两次基本都能过。
+                // 这里**不写判重字段**，下一轮这条消息仍然算新的，会再走一遍发送。
+                Log2.add("[send] 这条没发出去（第 ${retryCount} 次），下一轮重试")
+                activeUntil = SystemClock.elapsedRealtime() + 30_000L
+                return 1_600L
+            }
+            Log2.add("[send] 连续 ${retryCount} 次没发出去，先放弃这条，免得同一句刷屏")
+            // 三次都没发出去也必须记一笔：否则每轮都在同一句上死循环、无限打接口。
             lastHandledKey = key
             p.lastKey = key
             p.lastKeyNorm = norm
             p.lastKeyAt = SystemClock.elapsedRealtime()
             p.replyTitle = chat.title.trim()
             p.replyNorm = norm
-            Log2.add("[send] 这条没发出去，先记成已处理，避免同一句反复刷")
+            lastUnanswered = 0
         }
         return 350L
     }
@@ -511,6 +600,22 @@ class RunnerService : Service() {
         val current = ScreenChat.capture()?.let { ScreenChat.decode(it) }
             ?.let { ScreenChat.read(it, if (imeShown()) 0.55f else 0.93f) }
         return current?.title?.trim() == title.trim()
+    }
+
+    /** 两个标题是不是同一个会话。OCR 会在名字后面多认一个字母、少认一个字，直接字符串比会来回「换会话」。 */
+    private fun sameTitle(a: String, b: String): Boolean {
+        val x = a.filter { it.isLetterOrDigit() }.lowercase()
+        val y = b.filter { it.isLetterOrDigit() }.lowercase()
+        if (x.isEmpty() || y.isEmpty()) return true
+        if (x == y) return true
+        // 一个是另一个的前缀（大号 / 大号A / 大号(3)）就算同一个
+        if (x.startsWith(y) || y.startsWith(x)) return true
+        // 长度接近时允许一个字的差异
+        if (kotlin.math.abs(x.length - y.length) > 2) return false
+        var diff = 0
+        val n = minOf(x.length, y.length)
+        for (i in 0 until n) if (x[i] != y[i]) diff++
+        return diff <= 1 && kotlin.math.abs(x.length - y.length) <= 1
     }
 
     private fun allowed(p: Prefs, title: String): Boolean {
@@ -543,7 +648,7 @@ class RunnerService : Service() {
     private fun openKeyboard(user: Int, w: Int, h: Int): Boolean {
         if (imeShown()) return true
         ensureTextMode(w, h)
-        repeat(2) { round ->
+        repeat(3) { round ->
             val png = ScreenChat.capture()
             val pill = png?.let { ScreenChat.inputPill(it) }
             if (pill == null) {
@@ -552,9 +657,20 @@ class RunnerService : Service() {
                 return@repeat
             }
             // 微信的输入框对「瞬间点击」不敏感，用 90ms 的原地 swipe 才稳定触发
-            sh("input swipe ${pill[0]} ${pill[1]} ${pill[0]} ${pill[1]} 90", 10_000, "点输入框")
+            sh("input swipe ${pill[0]} ${pill[1]} ${pill[0]} ${pill[1]} ${if (round == 0) 90 else 130}", 10_000, "点输入框")
             if (waitIme()) return true
-            Thread.sleep(180)
+            Thread.sleep(180 + round * 160L)
+        }
+        // 最后一招：连按两次返回键把「+」面板/表情面板彻底收掉，再点一次
+        sh("input keyevent 4", 8_000, "收面板")
+        Thread.sleep(200)
+        sh("input keyevent 4", 8_000, "再收面板")
+        Thread.sleep(260)
+        val png = ScreenChat.capture()
+        val pill = png?.let { ScreenChat.inputPill(it) }
+        if (pill != null) {
+            sh("input swipe ${pill[0]} ${pill[1]} ${pill[0]} ${pill[1]} 140", 10_000, "最后再点一次输入框")
+            if (waitIme()) return true
         }
         Log2.add("[send] 键盘没弹出来，这轮不动")
         return false
@@ -646,22 +762,18 @@ class RunnerService : Service() {
      * 之前只按一次回车就当成功：有时回车被输入法吞掉，字停在框里，用户得自己点发送。
      */
     private fun sendAndConfirm(user: Int, w: Int, h: Int, text: String): Boolean {
-        // 键盘没弹着的时候回车会被聊天页吃掉：先确认键盘真的起来，再发
-        // 注意：切回原输入法后输入法会话是新的，旧会话上的回车会被吞掉。所以这里无条件重开一次键盘。
-        run {
-            sh("input keyevent 4", 8_000, "收起面板")
-            Thread.sleep(180)
-            openKeyboard(user, w, h)
-            Thread.sleep(220)
-        }
+        // 刚敲完字，键盘一定是亮着的：直接按回车。以前这里先按返回、再重开一次键盘（多花 2 秒），
+        // 只有回车被吞掉时才需要重开。
         repeat(3) { attempt ->
             sh("input keyevent 66", 10_000, "发送")
-            Thread.sleep(430)
-            if (looksSent(text)) {
+            Thread.sleep(420)
+            val png = ScreenChat.capture()
+            val key = text.filter { it.isLetterOrDigit() }.take(12)
+            if (png != null && ScreenChat.sentCheck(png, key)) {
                 if (attempt > 0) Log2.add("[send] 第 ${attempt + 1} 次回车才发出去")
                 return true
             }
-            Log2.add("[send] 第 ${attempt + 1} 次回车没动静，重来")
+            Log2.add("[send] 第 ${attempt + 1} 次回车没动静，重开键盘再试")
             // 输入法可能已经把键盘收掉了：重新点开输入框再回车
             openKeyboard(user, w, h)
             Thread.sleep(240)
@@ -672,7 +784,9 @@ class RunnerService : Service() {
         if (openKeyboard(user, w, h)) {
             sh("input keyevent 66", 10_000, "再回车")
             Thread.sleep(620)
-            if (looksSent(text)) {
+            val png = ScreenChat.capture()
+            val key = text.filter { it.isLetterOrDigit() }.take(12)
+            if (png != null && ScreenChat.sentCheck(png, key)) {
                 Log2.add("[send] 键盘重开后回车才发出去")
                 return true
             }
@@ -689,14 +803,7 @@ class RunnerService : Service() {
         // 不能只比自己气泡：气泡会被裁切、绿泡颜色判定偶尔失手，误报「没发出去」会导致重复回复。
         val key = text.filter { it.isLetterOrDigit() }.take(12)
         val png = ScreenChat.capture() ?: return false
-        val bmp = ScreenChat.decode(png) ?: return false
-        val full = ScreenChat.allText(bmp).filter { it.isLetterOrDigit() }
-        val bar = ScreenChat.inputBarText(png).filter { it.isLetterOrDigit() }
-        if (key.length >= 2) {
-            if (!bar.contains(key) && full.contains(key)) return true
-            return bar.isEmpty()
-        }
-        return bar.isEmpty()
+        return ScreenChat.sentCheck(png, key)
     }
 
     /** 发完把输入状态收干净：键盘不收，对面会一直显示「对方正在输入…」。 */
@@ -720,20 +827,36 @@ class RunnerService : Service() {
 
         // 关键：分身（u999）里的微信用的是 **user 0 的输入法服务**（dumpsys 里 session 的 userId=0），
         // 所以这里切的是 u0 的默认输入法，不能带 --user 999。
-        val cur = Shell.text("settings get secure default_input_method").trim()
+        // 读一次 settings 要走一个 shell 往返（≈0.5s），一分钟内不会变，缓存着用。
+        val mono = SystemClock.elapsedRealtime()
+        val cur = if (imeDefault.isNotEmpty() && mono - imeDefaultAt < 60_000L) {
+            imeDefault
+        } else {
+            Shell.text("settings get secure default_input_method").trim().also {
+                if (it.isNotEmpty()) {
+                    imeDefault = it
+                    imeDefaultAt = mono
+                }
+            }
+        }
         if (cur.isEmpty()) return false
         if (cur != TypeIme.ID) {
             p.prevIme = cur
             sh("ime enable ${TypeIme.ID}", 10_000, "启用打字输入法")
             sh("ime set ${TypeIme.ID}", 10_000, "切到打字输入法")
+            imeDefault = TypeIme.ID
+            imeDefaultAt = mono
             Thread.sleep(320)
-        }
-
-        val now = Shell.text("settings get secure default_input_method").trim()
-        if (!now.contains("wxgate")) {
-            Log2.add("[ime] 输入法没切过去（$now），改用粘贴")
-            restoreIme(p)
-            return false
+            // 每台机第一次切的时候验一下；后面同一个进程内不再来回读 settings，每条消息省 1 秒
+            if (!imeVerified) {
+                val nowIme = Shell.text("settings get secure default_input_method").trim()
+                if (!nowIme.contains("wxgate")) {
+                    Log2.add("[ime] 输入法没切过去（$nowIme），改用粘贴")
+                    restoreIme(p)
+                    return false
+                }
+                imeVerified = true
+            }
         }
 
         if (!openKeyboard(user, w, h)) {
@@ -743,26 +866,8 @@ class RunnerService : Service() {
         }
         Thread.sleep(160)
 
-        // 你正在这个会话里自己打字：这一轮先让开，别把人家的草稿清掉
-        // 只有键盘真的弹着时，这条带子才是输入栏；键盘收起时那是聊天区（会读到对方的气泡）
-        if (!boxDirty && imeShown()) {
-            val peek = ScreenChat.capture()?.let { ScreenChat.inputBarText(it) } ?: ""
-            val looksLikeTime = peek.contains("月") && peek.contains("日") ||
-                Regex("^\\d{1,2}:\\d{2}$").matches(peek) ||
-                Regex("^[\\d\\s:：./月日年]+$").matches(peek)
-            // 取样带比输入栏宽，聊天区最后几条会漏进来 —— 是聊天内容就不算「你在打字」
-            val fromChat = recentBubbles.any { b ->
-                b.isNotBlank() && (b.contains(peek) || (b.length >= 4 && peek.contains(b.take(8))))
-            }
-            if (fromChat) Log2.add("[send] 输入栏取样拿到的是聊天内容（${'$'}peek），忽略")
-            // 暂时关掉「你在打字」的保护：OCR 取样带横跨聊天区，误判率太高，导致一条都不回。
-            if (false && peek.length in 2..40 && peek.any { it.isLetter() } && !looksLikeTime && !fromChat) {
-                Log2.add("[send] 输入框里有字（${peek}），可能你在打字，这轮先不动")
-                userBusy = true
-                restoreIme(p)
-                return false
-            }
-        }
+        // （原来这里会再截一次屏、跑一次 OCR 判断「你是不是自己在打字」，
+        //  这条保护早就关了，却在每条消息上白花 1.5 秒 —— 直接删掉。）
 
         // 敲之前先把框里可能残留的字删干净：不然新字会插在旧字中间（上一版就出过
         // 「你好呀，今天过得我用输入法…怎么样」这种缝合怪）。
@@ -802,9 +907,11 @@ class RunnerService : Service() {
     private fun restoreIme(p: Prefs) {
         val prev = p.prevIme
         if (prev.isEmpty() || prev == TypeIme.ID) return
-        val cur = Shell.text("settings get secure default_input_method").trim()
-        if (cur == prev) return
+        // imeDefault 记的是「当前默认输入法」最近一次观测值：已经是我们切回去的那个就不用再切
+        if (imeDefault == prev) return
         sh("ime set $prev", 10_000, "切回原输入法")
+        imeDefault = prev
+        imeDefaultAt = SystemClock.elapsedRealtime()
     }
 
     /** 在等待期间持续补按键，让「对方正在输入…」一直亮着，而不是闪一下就消失。 */

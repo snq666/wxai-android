@@ -90,6 +90,48 @@ object ScreenChat {
         }
     }
 
+    /**
+     * 一次 OCR 同时判断「这句话发出去了没有」：
+     * 整屏文字里出现这段话、且输入栏那一条里已经没有它（或者输入栏是空的），就算发出去了。
+     * 以前这里要截两次屏、跑两次 OCR（allText + inputBarText），一条消息光确认就花 3 秒。
+     */
+    fun sentCheck(png: ByteArray, key: String): Boolean {
+        val bmp = decode(png) ?: return false
+        val scale = 0.62f
+        val small = Bitmap.createScaledBitmap(
+            bmp,
+            (bmp.width * scale).toInt(),
+            (bmp.height * scale).toInt(),
+            true
+        )
+        val result = try {
+            Tasks.await(recognizer.process(InputImage.fromBitmap(small, 0)), 20, TimeUnit.SECONDS)
+        } catch (e: Throwable) {
+            Log2.add("[ocr] 发送确认失败：${e.message}")
+            return false
+        }
+        val h = small.height.toFloat()
+        val barTop = h * 0.56f
+        val barBottom = h * 0.68f
+        val full = StringBuilder()
+        val bar = StringBuilder()
+        for (block in result.textBlocks) {
+            for (ln in block.lines) {
+                val t = ln.text.replace(" ", "")
+                full.append(t)
+                val cy = ln.boundingBox?.centerY()?.toFloat() ?: -1f
+                if (cy in barTop..barBottom) bar.append(t)
+            }
+        }
+        val whole = full.toString().filter { it.isLetterOrDigit() }
+        val inBar = bar.toString().filter { it.isLetterOrDigit() }
+        if (key.length >= 2) {
+            if (!inBar.contains(key) && whole.contains(key)) return true
+            return inBar.isEmpty()
+        }
+        return inBar.isEmpty()
+    }
+
     /** 整屏文字（配对码这类系统界面用），返回所有行拼成的文本 */
     fun allText(bitmap: Bitmap): String {
         val scale = 0.8f

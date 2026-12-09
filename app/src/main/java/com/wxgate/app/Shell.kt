@@ -247,6 +247,8 @@ object Shell {
             lastReason = "手机的「无线调试」现在是关着的。\n\n" +
                 "去 设置 → 开发者选项 → 无线调试 打开它，再回来点一次。\n" +
                 "换过 Wi-Fi 或手机重启过，它都会被系统关掉。"
+            state = "无线调试关着"
+            live = false
             return false
         }
 
