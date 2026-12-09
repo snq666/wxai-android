@@ -20,12 +20,42 @@
             android:layout_height="wrap_content"
             android:text="人格" />
 
+        <LinearLayout
+            android:id="@+id/persona_card_list"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btn_persona_wizard"
+            style="@style/Widget.Material3.Button"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:text="创建专属人格" />
+
+        <TextView
+            android:id="@+id/tv_persona_wizard_status"
+            style="@style/WxRowSub"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="4dp"
+            android:text="用场景答题建立初始人格，之后可以试聊和校准" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btn_persona_wizard_off"
+            style="@style/Widget.Material3.Button.TextButton"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="切回原手填人格"
+            android:visibility="gone" />
+
         <TextView
             style="@style/WxGroupLabel"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginTop="20dp"
-            android:text="她现在的样子" />
+            android:text="当前关系与语气" />
 
         <com.google.android.material.card.MaterialCardView
             style="@style/WxCard"
@@ -42,7 +72,7 @@
                     android:id="@+id/tv_evolve_state"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:text="关系：刚认识 · 温度 20/100 · 心情 平静 2/5"
+                    android:text="关系：刚认识"
                     android:textColor="@color/text"
                     android:textSize="14sp" />
 
@@ -52,7 +82,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="6dp"
-                    android:text="她会照着聊天自己挪：被认真对待会变近，被冷落会退回去，不是只会越来越熟。" />
+                    android:text="关系与当下语气分别更新。" />
 
                 <com.google.android.material.materialswitch.MaterialSwitch
                     android:id="@+id/sw_evolve"
@@ -60,7 +90,7 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="10dp"
                     android:checked="true"
-                    android:text="让她自己变"
+                    android:text="随对话更新关系和语气"
                     android:textColor="@color/text"
                     android:textSize="14sp"
                     app:thumbTint="@color/switch_thumb"
@@ -69,6 +99,7 @@
         </com.google.android.material.card.MaterialCardView>
 
         <TextView
+            android:id="@+id/manual_identity_label"
             style="@style/WxGroupLabel"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
@@ -76,6 +107,7 @@
             android:text="她是谁" />
 
         <com.google.android.material.card.MaterialCardView
+            android:id="@+id/manual_identity_block"
             style="@style/WxCard"
             android:layout_width="match_parent"
             android:layout_height="wrap_content">
@@ -153,6 +185,7 @@
         </com.google.android.material.card.MaterialCardView>
 
         <TextView
+            android:id="@+id/manual_style_label"
             style="@style/WxGroupLabel"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
@@ -160,6 +193,7 @@
             android:text="说话方式" />
 
         <com.google.android.material.card.MaterialCardView
+            android:id="@+id/manual_style_block"
             style="@style/WxCard"
             android:layout_width="match_parent"
             android:layout_height="wrap_content">
@@ -320,7 +354,7 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginTop="24dp"
-            android:text="她记得你" />
+            android:text="长期记忆" />
 
         <com.google.android.material.card.MaterialCardView
             style="@style/WxCard"
@@ -334,10 +368,11 @@
                 android:padding="14dp">
 
                 <com.google.android.material.textfield.TextInputLayout
+                    android:id="@+id/manual_memo_block"
                     style="@style/WxInput"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:hint="她记得的事">
+                    android:hint="手填备忘（用于手填人格）">
 
                     <com.google.android.material.textfield.TextInputEditText
                         android:id="@+id/et_memory"
@@ -348,6 +383,25 @@
                         android:minLines="4"
                         android:textSize="14sp" />
                 </com.google.android.material.textfield.TextInputLayout>
+
+                <TextView
+                    android:id="@+id/tv_verified_memory"
+                    style="@style/WxRowSub"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:text="最近会话暂无已核对的长期记忆" />
+
+                <TextView
+                    android:id="@+id/btn_memory_archive"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:background="?attr/selectableItemBackground"
+                    android:paddingTop="8dp"
+                    android:paddingBottom="8dp"
+                    android:text="查看旧版档案（已隔离）"
+                    android:textColor="@color/text_muted"
+                    android:visibility="gone" />
 
                 <LinearLayout
                     android:layout_width="match_parent"
@@ -402,7 +456,7 @@
                         android:paddingTop="8dp"
                         android:paddingEnd="16dp"
                         android:paddingBottom="8dp"
-                        android:text="现在整理一次"
+                        android:text="核对最近来信"
                         android:textColor="@color/text"
                         android:textSize="13sp" />
 
@@ -413,7 +467,7 @@
                         android:background="?attr/selectableItemBackground"
                         android:paddingTop="8dp"
                         android:paddingBottom="8dp"
-                        android:text="清空"
+                        android:text="清空会话记忆"
                         android:textColor="@color/text_muted"
                         android:textSize="13sp" />
                 </LinearLayout>
@@ -421,6 +475,7 @@
         </com.google.android.material.card.MaterialCardView>
 
         <TextView
+            android:id="@+id/manual_boundary_label"
             style="@style/WxGroupLabel"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
@@ -428,6 +483,7 @@
             android:text="底线" />
 
         <com.google.android.material.card.MaterialCardView
+            android:id="@+id/manual_boundary_block"
             style="@style/WxCard"
             android:layout_width="match_parent"
             android:layout_height="wrap_content">

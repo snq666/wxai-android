@@ -104,14 +104,8 @@ class ActionReceiver : BroadcastReceiver() {
                 Log2.add("pw", "a11y 窗口文字 ${txt.length} 字")
             }
             EVOLVE -> {
-                // 调试用：拿 transcript 立刻跑一次关系/心情整理
-                val p = Prefs.of(ctx)
-                val lines = p.transcript.lines().filter { it.length > 2 && (it.startsWith("u|") || it.startsWith("a|")) }
-                val msgs = lines.map { val r = if (it.startsWith("a|")) "assistant" else "user"; ApiClient.Msg(r, it.substring(2)) }
-                Thread {
-                    val ok = Evolve.refresh(p, msgs, force = true)
-                    Log2.add("ev", "手动整理 " + if (ok) "成功" else "失败")
-                }.start()
+                // Backwards-compatible diagnostic only: old transcripts cannot mutate state.
+                Log2.add("ev", WizardPersona.summary(Prefs.of(ctx)).replace('\n',' '))
             }
             PROMPT -> {
                 // 调试用：直接弹出「填配对码」的通知，验证通知栏能不能原地输入

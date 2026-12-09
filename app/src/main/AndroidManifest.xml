@@ -46,6 +46,12 @@
             android:label="@string/app_name"
             android:windowSoftInputMode="adjustResize" />
 
+        <activity
+            android:name=".PersonaWizardActivity"
+            android:screenOrientation="portrait"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize" />
+
         <!-- Shizuku：借它的 shell 身份跨用户截屏 / 点按 / 写剪贴板 -->
         <service
             android:name=".RunnerService"

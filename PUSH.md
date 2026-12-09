@@ -32,12 +32,14 @@ git push -u origin main
 
 GitHub 上建仓库时选 **Public**，不要勾 README / .gitignore / License（会和本地历史冲突）。
 
-## 当前状态
+## 首次发布记录（7.9）
 
 - 96 个文件，`versionCode 73` / `versionName 7.9`
 - `dist/wxai-7.9.apk`：59,492,119 字节
   SHA-256 `BBAE93AF23B7DB77A122B5C4A4B81D8B7E3B17DE8A5F097604B37B7F0731EAF0`
 - 许可证 GPL-3.0（因为内置 ADB 客户端用的是 GPL 的 `libadb-android`）
+
+最新版本、APK 下载及校验值见 [README](README.md)。用于覆盖升级的签名私钥由维护者离线保存，不要放进仓库。
 
 ## 发版建议
 

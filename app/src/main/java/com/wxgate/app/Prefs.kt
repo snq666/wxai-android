@@ -31,6 +31,52 @@ class Prefs private constructor(private val sp: SharedPreferences) {
         get() = sp.getBoolean("enabled", false)
         set(v) = sp.edit().putBoolean("enabled", v).apply()
 
+    val wizardPersona: String
+        get() = sp.getString("wizard_persona", "").orEmpty()
+
+    val personaCardCount get() = sp.getInt("persona_card_count", 0)
+    val activeCardNumber get() = sp.getInt("persona_card_active", 0)
+    fun savedPersonaCard(number: Int) = sp.getString("persona_card_$number", null)
+
+    /** Publish the library entry, active indicator and actual reply persona in one edit. */
+    fun selectPersonaCard(number: Int, raw: String) {
+        val edit = sp.edit().putInt("persona_card_active", number).putString("wizard_persona", raw)
+        if (number > 0) {
+            edit.putString("persona_card_$number", raw)
+            if (number > personaCardCount) edit.putInt("persona_card_count", number)
+        }
+        edit.apply()
+    }
+
+    fun watchPersonaMemory(listener: SharedPreferences.OnSharedPreferenceChangeListener, enabled: Boolean) {
+        if (enabled) sp.registerOnSharedPreferenceChangeListener(listener)
+        else sp.unregisterOnSharedPreferenceChangeListener(listener)
+    }
+
+    var wizardRelations: String
+        get() = sp.getString("wizard_relations", "").orEmpty()
+        set(v) = sp.edit().putString("wizard_relations", v).apply()
+
+    var wizardLastRelation: String
+        get() = sp.getString("wizard_last_relation", "").orEmpty()
+        set(v) = sp.edit().putString("wizard_last_relation", v).apply()
+
+    var verifiedMemory: String
+        get() = sp.getString("verified_memory", "").orEmpty()
+        set(v) = sp.edit().putString("verified_memory", v).apply()
+
+    var lastMemoryScope: String
+        get() = sp.getString("last_memory_scope", "").orEmpty()
+        set(v) = sp.edit().putString("last_memory_scope", v).apply()
+
+    var memoryArchive: String
+        get() = sp.getString("memory_archive", "").orEmpty()
+        set(v) = sp.edit().putString("memory_archive", v).apply()
+
+    var memoryFormat: Int
+        get() = sp.getInt("memory_format", 0)
+        set(v) = sp.edit().putInt("memory_format", v).apply()
+
     /** 引导页（连接手机、通知、后台、常亮）走完才进主界面 */
     var pairCardWanted: Boolean
         get() = sp.getBoolean("pair_card_wanted", false)

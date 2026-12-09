@@ -6,6 +6,8 @@ package com.wxgate.app
 object Persona {
 
     fun system(p: Prefs): String {
+        Memory.migrate(p)
+        WizardPersona.get(p)?.let { return WizardPersona.prompt(it) }
         val name = p.name.trim()
         val sb = StringBuilder()
 
@@ -62,14 +64,6 @@ object Persona {
 
         if (p.taboo.isNotBlank()) {
             sb.append("\n不要碰：").append(p.taboo.trim()).append('\n')
-        }
-
-        // 关系与心情：不是写死的人设，是会随聊天浮动的状态
-        if (p.evolveOn) {
-            sb.append('\n').append(Evolve.hint(p)).append('\n')
-            if (p.lastTone.isNotBlank()) {
-                sb.append("这会儿说话的口气参考：").append(p.lastTone.trim()).append("。\n")
-            }
         }
 
         sb.append(

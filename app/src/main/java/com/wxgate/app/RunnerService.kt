@@ -10,6 +10,7 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Base64
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.random.Random
 
 /**
@@ -35,6 +36,9 @@ class RunnerService : Service() {
 
         /** 最近一轮看到的对话（给「现在整理一次」用） */
         @Volatile var lastHistory: List<ApiClient.Msg> = emptyList()
+        data class PartnerTurn(val scope:String,val text:String)
+        @Volatile var lastPartnerTurn: PartnerTurn? = null
+            private set
 
         /** 调试用：下一轮不发接口，直接把这个字符串打进输入框发出去（验证打字节奏用）。 */
         @Volatile
@@ -313,11 +317,12 @@ class RunnerService : Service() {
             Log2.add("[s] ${chat.title} 对方$otherCount 已回${p.replyCount} 共${chat.bubbles.size}条 键盘${if (imeShown()) "开" else "关"}")
         }
         // 第一次跑（刚装好 / 刚清过数据）先只记住进度，不去追几小时前的旧消息。
-        if (!forceNext && p.lastKey.isEmpty() && p.replyCount == 0) {
+        if (!forceNext && ((p.lastKey.isEmpty() && p.replyCount == 0) || p.replyTitle != chat.title.trim())) {
             p.lastKey = key
             p.lastKeyNorm = norm
             p.lastKeyAt = now0
             p.replyCount = otherCount
+            p.replyTitle = chat.title.trim()
             trace("先记住当前进度，不追旧消息")
             return 1500
         }
@@ -369,9 +374,6 @@ class RunnerService : Service() {
 
         val history = buildHistory(chat, 8)
         lastHistory = history
-        p.transcript = history.joinToString("\n") {
-            (if (it.role == "assistant") "a" else "u") + "|" + it.content.replace('\n', ' ')
-        }
         // 对方一次发了好几条：把它们并成一段一起理解
         val incoming = chat.bubbles.filter { !it.mine }
         val batchText = if (otherCount > p.replyCount) incoming.takeLast(otherCount - p.replyCount).joinToString("\n") { it.text } else ""
@@ -383,7 +385,11 @@ class RunnerService : Service() {
             Log2.add("[rt] 从看见新消息到开始回应 ${t0 - newSeenAt}ms")
             newSeenAt = 0L
         }
-        val keyboardUp = openKeyboard(user, chat.width, chat.height)
+        val personaSnapshot = p.wizardPersona
+        val wizardActive = WizardPersona.decode(personaSnapshot) != null
+        val wizardDraft = AtomicReference<WizardPersona.Draft?>(null)
+        // While a model request is running, don't touch the keyboard for a wizard persona.
+        val keyboardUp = !wizardActive && openKeyboard(user, chat.width, chat.height)
         if (keyboardUp) nudgeTyping()
         Log2.add("[perf] 键盘 ${SystemClock.elapsedRealtime() - t0}ms")
 
@@ -393,14 +399,11 @@ class RunnerService : Service() {
         } else {
             var outcome: ApiClient.Outcome? = null
             val asker = Thread {
-                outcome = ApiClient.chat(
-                    baseUrl = p.baseUrl,
-                    apiKey = p.apiKey,
-                    model = p.model,
-                    system = Persona.system(p),
-                    history = history.dropLast(1),
-                    userText = ask ?: batchText.ifEmpty { history.lastOrNull()?.content ?: last.text }
-                )
+                // Only use the partner bubble(s) as this turn, never the assistant's own output.
+                val incomingText = ask ?: batchText.ifEmpty { last.text }
+                val draft = WizardPersona.answer(p,user,chat.title,history.dropLast(1),incomingText,ask==null && !forceNext)
+                wizardDraft.set(draft)
+                outcome = draft.outcome
             }
             asker.isDaemon = true
             asker.start()
@@ -430,6 +433,12 @@ class RunnerService : Service() {
             o.text
         }
 
+        if (p.wizardPersona != personaSnapshot ||
+                !alive.get() || !p.enabled || !allowed(p, chat.title) || !sameChatBeforeSending(user, chat.title)) {
+            lastScreenHash = 0
+            Log2.add("[send] 人格、会话或开关变化，未发送")
+            return 1000L
+        }
         Log2.add("[ai] ${chat.title} ← ${text.take(40)}")
         val t1 = SystemClock.elapsedRealtime()
         // 语音回复：短句才发语音，太长的还是打字（免得按住几十秒）
@@ -458,38 +467,26 @@ class RunnerService : Service() {
             jitterMs = Random.nextLong(0L, (minIntervalSec * 120L).coerceAtLeast(400L))
             p.bumpToday()
             Notif.update(this)
-            refreshMemorySoon(p, history)
-            refreshEvolveSoon(p, history)
+            wizardDraft.get()?.let {
+                if (it.mayLearn) {
+                    lastPartnerTurn = PartnerTurn(it.scope,it.incoming)
+                    WizardPersona.sent(p,it)
+                }
+            }
         } else {
             Log2.add("[send] 粘贴或发送失败")
         }
         return 350L
     }
 
-    /** 关系与心情要打一次接口，同样丢后台。 */
-    private fun refreshEvolveSoon(p: Prefs, transcript: List<ApiClient.Msg>) {
-        if (!p.evolveOn) return
-        val snapshot = transcript.takeLast(8)
-        Thread {
-            try {
-                Evolve.refresh(p, snapshot)
-            } catch (e: Throwable) {
-                Log2.add("[ev] 失败 ${e.javaClass.simpleName}")
-            }
-        }.start()
-    }
-
-    /** 记忆更新要打一次接口，放后台做，别堵住聊天循环。 */
-    private fun refreshMemorySoon(p: Prefs, transcript: List<ApiClient.Msg>) {
-        if (!Memory.shouldRefresh(p)) return
-        val snapshot = transcript.takeLast(8)
-        Thread {
-            try {
-                Memory.refresh(p, snapshot)
-            } catch (e: Throwable) {
-                Log2.add("[mem] 整理失败 ${e.javaClass.simpleName}")
-            }
-        }.start()
+    private fun sameChatBeforeSending(user: Int, title: String): Boolean {
+        val focus = Shell.text("dumpsys window 2>/dev/null | grep -m1 mCurrentFocus", 6_000)
+        if (!focus.contains(WxTree.WECHAT_PKG)) return false
+        val currentUser = Regex("""u(\d+)\s+""").find(focus)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+        if (currentUser != user) return false
+        val current = ScreenChat.capture()?.let { ScreenChat.decode(it) }
+            ?.let { ScreenChat.read(it, if (imeShown()) 0.55f else 0.93f) }
+        return current?.title?.trim() == title.trim()
     }
 
     private fun allowed(p: Prefs, title: String): Boolean {

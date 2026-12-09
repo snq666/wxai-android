@@ -11,8 +11,18 @@ android {
         applicationId = "com.wxgate.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 76
-        versionName = "7.12"
+        versionCode = 77
+        versionName = "7.13"
+    }
+
+    val upgradeKeystore = providers.environmentVariable("WXAI_SIGNING_STORE").orNull
+    if (upgradeKeystore != null) {
+        signingConfigs.getByName("debug").apply {
+            storeFile = file(upgradeKeystore)
+            storePassword = providers.environmentVariable("WXAI_SIGNING_STORE_PASSWORD").orElse("android").get()
+            keyAlias = providers.environmentVariable("WXAI_SIGNING_KEY_ALIAS").orElse("androiddebugkey").get()
+            keyPassword = providers.environmentVariable("WXAI_SIGNING_KEY_PASSWORD").orElse("android").get()
+        }
     }
 
     buildTypes {
@@ -38,6 +48,7 @@ android {
 }
 
 dependencies {
+    testImplementation("junit:junit:4.13.2")
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("com.github.MuntashirAkon:libadb-android:3.1.1")
