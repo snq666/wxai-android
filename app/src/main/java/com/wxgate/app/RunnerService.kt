@@ -490,6 +490,15 @@ class RunnerService : Service() {
             }
         } else {
             Log2.add("[send] 粘贴或发送失败")
+            // 没发出去也要记一笔：否则下一轮又把同一句当新消息再回一遍，
+            // 半小时能刷出十几条重复消息。漏回一条的代价远小于刷屏。
+            lastHandledKey = key
+            p.lastKey = key
+            p.lastKeyNorm = norm
+            p.lastKeyAt = SystemClock.elapsedRealtime()
+            p.replyTitle = chat.title.trim()
+            p.replyNorm = norm
+            Log2.add("[send] 这条没发出去，先记成已处理，避免同一句反复刷")
         }
         return 350L
     }

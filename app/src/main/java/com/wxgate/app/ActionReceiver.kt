@@ -27,6 +27,7 @@ class ActionReceiver : BroadcastReceiver() {
         const val PROMPT = "com.wxgate.app.action.PROMPT"
         const val A11YDUMP = "com.wxgate.app.action.A11YDUMP"
         const val EVOLVE = "com.wxgate.app.action.EVOLVE"
+        const val OPEN = "com.wxgate.app.action.OPEN"
     }
 
     override fun onReceive(ctx: Context, intent: Intent) {
@@ -187,6 +188,28 @@ class ActionReceiver : BroadcastReceiver() {
                         it.write(sb.toString().toByteArray())
                     }
                     Log2.add("ui", "扫描已写入 last_scan.txt（${sb.length} 字）")
+                }.start()
+            }
+            OPEN -> {
+                // 调试用：靠 OCR 找会话名再点进去（和引擎里 openChatFromTabs 同一套逻辑，不盲点）
+                // am broadcast -a com.wxgate.app.action.OPEN -p com.wxgate.app --es t 文件传输助手
+                val title = intent.getStringExtra("t") ?: ""
+                val app = ctx.applicationContext
+                Thread {
+                    val png = ScreenChat.capture()
+                    val txt = png?.let { ScreenChat.decode(it) }?.let { ScreenChat.allText(it) } ?: ""
+                    val hit = if (png != null && title.isNotBlank()) Locate.byText(png, title) else null
+                    Log2.add("ui", "OPEN png=${png?.size ?: 0} 文本=${txt.length}字 含文件=${txt.contains("文件")} hit=$hit")
+                    if (hit == null) {
+                        Log2.add("ui", "列表里没找到「$title」：${txt.replace("\n", " | ").take(160)}")
+                        return@Thread
+                    }
+                    Shell.run("input tap ${hit.first} ${hit.second}", 10_000)
+                    Thread.sleep(900)
+                    val png2 = ScreenChat.capture()
+                    val bmp2 = png2?.let { ScreenChat.decode(it) }
+                    val chat = bmp2?.let { ScreenChat.read(it) }
+                    Log2.add("ui", "点开「$title」@${hit.first},${hit.second} → 现在标题=${chat?.title ?: "读不到"}")
                 }.start()
             }
         }

@@ -125,6 +125,7 @@
                 <action android:name="com.wxgate.app.action.PROMPT" />
                 <action android:name="com.wxgate.app.action.A11YDUMP" />
                 <action android:name="com.wxgate.app.action.EVOLVE" />
+                <action android:name="com.wxgate.app.action.OPEN" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>
         </receiver>
